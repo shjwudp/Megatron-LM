@@ -292,19 +292,19 @@ class FsdpContext:
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
         if self.grad_staging_on_compute_stream:
-            self._release_grad_buffers()
+            self.release_grad_buffers()
 
-    def _retain_grad_buffers(
+    def retain_grad_buffers(
         self, buffers: list[torch.Tensor], allocation_stream: torch.cuda.Stream
     ) -> None:
-        """Keep packed inputs alive through inner reduction and local accumulation."""
+        """Retain a batch of inputs allocated on one stream after enqueuing their reductions."""
         done = self.inner_reduction_stream.record_event()
         self._pending_grad_buffers.append(
             _GradReductionInputs(tuple(buffers), done, allocation_stream)
         )
 
-    def _release_grad_buffers(self, *, keep: int = 0) -> None:
-        """Order storage reuse on its allocation stream before dropping references."""
+    def release_grad_buffers(self, *, keep: int = 0) -> None:
+        """Enqueue a completion wait on each allocation stream before releasing old batches."""
         while len(self._pending_grad_buffers) > keep:
             batch = self._pending_grad_buffers.popleft()
             batch.allocation_stream.wait_event(batch.done)

@@ -437,7 +437,7 @@ class FsdpModule:
             context.register_post_backward_hook()
             # Retire inputs from the previous backward before the first root unshards.
             if is_first_root and context.grad_staging_on_compute_stream:
-                context._release_grad_buffers()
+                context.release_grad_buffers()
             context.pre_backward()
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
@@ -475,7 +475,7 @@ class FsdpModule:
                 elif context.grad_staging_on_compute_stream:
                     if not buffers:
                         # Leave room for this module within the two-batch limit.
-                        context._release_grad_buffers(keep=1)
+                        context.release_grad_buffers(keep=1)
                     partial_grad = group.allocate_partial_grad_buffer()
                     self._reduce_inner_gradients(group, partial_grad)
                     buffers.append(partial_grad.local_buffer)
@@ -494,7 +494,7 @@ class FsdpModule:
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
             if buffers:
-                context._retain_grad_buffers(buffers, context.current_stream())
+                context.retain_grad_buffers(buffers, context.current_stream())
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""
