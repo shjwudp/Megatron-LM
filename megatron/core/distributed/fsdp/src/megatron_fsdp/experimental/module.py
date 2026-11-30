@@ -476,7 +476,9 @@ class FsdpModule:
                     if not buffers:
                         # Leave room for this module within the two-batch limit.
                         context._release_grad_buffers(keep=1)
-                    buffers.append(self._reduce_inner_gradients(group).local_buffer)
+                    partial_grad = group.allocate_partial_grad_buffer()
+                    self._reduce_inner_gradients(group, partial_grad)
+                    buffers.append(partial_grad.local_buffer)
                 else:
                     self._reduce_inner_gradients(group)
 
@@ -505,14 +507,18 @@ class FsdpModule:
         # finish_grad_sync(), without making compute wait for earlier collectives.
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
-    def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> DBuffer:
-        """Pack gradients, enqueue inner reduction, and return the packed input."""
+    def _reduce_inner_gradients(
+        self, group: FsdpParameterGroup, partial_grad: DBuffer | None = None
+    ) -> None:
+        """Pack gradients and enqueue inner reduction.
+
+        A caller-provided input is allocated on the compute stream and must stay alive
+        until the reduction finishes. Allocate on the reduction stream by default.
+        """
         context = self.context
         current_stream = context.current_stream()
         inner_reduction_stream = context.inner_reduction_stream
-        if context.grad_staging_on_compute_stream:
-            partial_grad = group.allocate_partial_grad_buffer()
-        else:
+        if partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
                 partial_grad = group.allocate_partial_grad_buffer()
             current_stream.wait_stream(inner_reduction_stream)
@@ -520,7 +526,6 @@ class FsdpModule:
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
-        return partial_grad
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:
