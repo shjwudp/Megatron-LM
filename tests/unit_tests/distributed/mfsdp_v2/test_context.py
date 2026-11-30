@@ -262,28 +262,37 @@ def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
     ] + [ExecutionEvent(module, Phase.BACKWARD) for module in [model.layers[1], model.layers[0]]]
 
 
+@pytest.mark.parametrize("staging", [False, True])
 @pytest.mark.parametrize(
     "gradient_finalization_mode",
     [GradientFinalizationMode.REDUCE_OUTER_AND_WAIT, GradientFinalizationMode.REDUCE_OUTER],
 )
 def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
-    distributed_setup, monkeypatch, gradient_finalization_mode
+    distributed_setup, monkeypatch, gradient_finalization_mode, staging
 ):
-    """Sibling roots should share one final wait across accumulated microbatches."""
+    """Sibling roots share backward-entry cleanup and the final gradient wait."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = MultiChildModel(dim=4, num_children=2).to(device)
 
-    with fully_shard_context(FsdpContext(device=device)) as context:
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(grad_staging_on_compute_stream=staging)
+        )
+    ) as context:
         fully_shard(model.layers[0], mesh=mesh, placements=_default_placements())
         fully_shard(model.layers[1], mesh=mesh, placements=_default_placements())
 
     finish_grad_sync = Mock(wraps=context.finish_grad_sync)
     monkeypatch.setattr(context, "finish_grad_sync", finish_grad_sync)
+    release_grad_buffers = Mock(wraps=context.release_grad_buffers)
+    monkeypatch.setattr(context, "release_grad_buffers", release_grad_buffers)
 
     with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
         model(torch.ones(2, 4, device=device)).sum().backward()
     finish_grad_sync.assert_not_called()
+    assert sum(not call.kwargs for call in release_grad_buffers.call_args_list) == int(staging)
+    release_grad_buffers.reset_mock()
 
     with context.finalize_gradients(mode=gradient_finalization_mode):
         model(torch.ones(2, 4, device=device)).sum().backward()
@@ -292,6 +301,8 @@ def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
         finish_grad_sync.assert_not_called()
         context.finish_grad_sync()
     finish_grad_sync.assert_called_once_with()
+    # Backward entry and finish_grad_sync drain the staged inputs once each.
+    assert sum(not call.kwargs for call in release_grad_buffers.call_args_list) == 2 * int(staging)
 
 
 def test_nested_prefetch_orders_use_dfs(distributed_setup):

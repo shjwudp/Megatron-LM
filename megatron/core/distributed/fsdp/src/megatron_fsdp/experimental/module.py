@@ -433,11 +433,7 @@ class FsdpModule:
         if context.is_recording_execution_order:
             context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.BACKWARD))
         if self.is_root():
-            is_first_root = not context._post_backward_hook_registered
-            context.register_post_backward_hook()
-            # Retire inputs from the previous backward before the first root unshards.
-            if is_first_root and context.grad_staging_on_compute_stream:
-                context.release_grad_buffers()
+            context.begin_autograd_backward()
             context.pre_backward()
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)

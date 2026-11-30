@@ -78,10 +78,8 @@ class FsdpContext:
     _roots: WeakKeyDictionary[nn.Module, None]
     # Names are relative to each FSDP root and absent until finalization.
     _module_names: WeakKeyDictionary[nn.Module, str]
-    # The optimizer runs on the current stream and must wait for reductions on
-    # this context's reduce-scatter stream. Each context owns its own stream, so
-    # independent roots sharing a context need only one completion callback.
-    _post_backward_hook_registered: bool
+    # Shared by all roots in this context until the autograd engine completes backward.
+    _autograd_backward_started: bool
 
     def __init__(
         self,
@@ -121,7 +119,7 @@ class FsdpContext:
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
-        self._post_backward_hook_registered = False
+        self._autograd_backward_started = False
         self._pending_grad_buffers: deque[_GradReductionInputs] = deque()
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
@@ -262,7 +260,7 @@ class FsdpContext:
         """Require a caller-owned wait or a pending autograd completion callback."""
         if (
             self._gradient_finalization_mode is not GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            or self._post_backward_hook_registered
+            or self._autograd_backward_started
         ):
             return
         raise RuntimeError(
@@ -318,6 +316,20 @@ class FsdpContext:
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
 
+    def begin_autograd_backward(self) -> None:
+        """Retire old gradient inputs and register completion at the first root."""
+        if self._autograd_backward_started:
+            return
+
+        # Wait for gradient reductions after all roots finish the shared backward.
+        # TODO(wujingyue): Switch to torch.autograd.graph.queue_callback() when Megatron-LM
+        # requires a PyTorch version that includes it:
+        # https://github.com/pytorch/pytorch/pull/193958
+        torch.autograd.Variable._execution_engine.queue_callback(self.post_backward)
+        self._autograd_backward_started = True
+        if self.grad_staging_on_compute_stream:
+            self.release_grad_buffers()
+
     def post_backward(self) -> None:
         """Finish backward cleanup and synchronize gradients when finalization is enabled."""
         self._run_delayed_post_backward_callbacks()
@@ -328,7 +340,7 @@ class FsdpContext:
         # after its schedule completes, including delayed weight gradients.
         if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
             self.finish_grad_sync()
-        self._post_backward_hook_registered = False
+        self._autograd_backward_started = False
 
     def _run_delayed_post_backward_callbacks(self) -> None:
         """Run deferred module completion callbacks once."""
@@ -336,25 +348,6 @@ class FsdpContext:
         while self._delayed_post_backward_callbacks:
             module, callback = self._delayed_post_backward_callbacks.pop()
             callback(module)
-
-    def register_post_backward_hook(self) -> None:
-        """Register one final callback for deferred cleanup and optional gradient sync.
-
-        Multiple FSDP roots can share this context. Waiting for the
-        reduce-scatter stream in each root's ``post_backward()`` would prevent
-        one root's backward compute from overlapping another root's gradient
-        reductions. Wait once at context-level autograd completion instead.
-        """
-
-        if self._post_backward_hook_registered:
-            # Another root sharing this context already queued the completion wait.
-            return
-        self._post_backward_hook_registered = True
-
-        # TODO(wujingyue): Switch to torch.autograd.graph.queue_callback() when Megatron-LM
-        # requires a PyTorch version that includes it:
-        # https://github.com/pytorch/pytorch/pull/193958
-        torch.autograd.Variable._execution_engine.queue_callback(self.post_backward)
 
 
 def _collect_backward_order(
