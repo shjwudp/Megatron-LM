@@ -31,7 +31,6 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -433,8 +432,8 @@ class FsdpModule:
         if context.is_recording_execution_order:
             context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.BACKWARD))
         if self.is_root():
-            context.begin_autograd_backward()
-            context.pre_backward()
+            context.register_post_backward_hook()
+            context.pre_backward(cast(nn.Module, self))
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
 
@@ -461,22 +460,15 @@ class FsdpModule:
         with self._nvtx_range("reduce_gradients"):
             context = self.context
             inner_reduction_stream = context.inner_reduction_stream
-            buffers = []
+
             for group in self._parameter_groups:
                 if not group.requires_grad:
                     continue
 
-                if not group.requires_inner_reduction:
-                    self._accumulate_local_gradients(group)
-                elif context.grad_staging_on_compute_stream:
-                    if not buffers:
-                        # Leave room for this module within the two-batch limit.
-                        context.release_grad_buffers(keep=1)
-                    partial_grad = group.allocate_partial_grad_buffer()
-                    self._reduce_inner_gradients(group, partial_grad)
-                    buffers.append(partial_grad.local_buffer)
-                else:
+                if group.requires_inner_reduction:
                     self._reduce_inner_gradients(group)
+                else:
+                    self._accumulate_local_gradients(group)
 
                 if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
                     continue
@@ -489,8 +481,6 @@ class FsdpModule:
                     context.outer_reduction_stream.wait_stream(inner_reduction_stream)
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
-            if buffers:
-                context.retain_grad_buffers(buffers, context.current_stream())
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""
@@ -503,25 +493,32 @@ class FsdpModule:
         # finish_grad_sync(), without making compute wait for earlier collectives.
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
-    def _reduce_inner_gradients(
-        self, group: FsdpParameterGroup, partial_grad: DBuffer | None = None
-    ) -> None:
-        """Pack gradients and enqueue inner reduction.
+    def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
+        """Pack on compute and enqueue reduction on the inner reduction stream.
 
-        A caller-provided input is allocated on the compute stream and must stay alive
-        until the reduction finishes. Allocate on the reduction stream by default.
+        Prepare and release the input on the inner reduction stream. A prefetched
+        input only needs its own readiness event before the compute stream writes it.
         """
         context = self.context
         current_stream = context.current_stream()
         inner_reduction_stream = context.inner_reduction_stream
-        if partial_grad is None:
+        prefetch = context.rs_prefetch
+        prepared = None if prefetch is None else prefetch.take(group)
+        if prepared is None:
             with torch.cuda.stream(inner_reduction_stream):
                 partial_grad = group.allocate_partial_grad_buffer()
             current_stream.wait_stream(inner_reduction_stream)
+        else:
+            partial_grad, ready = prepared
+            del prepared
+            current_stream.wait_event(ready)
         group.copy_gradients_to_partial_buffer(partial_grad)
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
+            del partial_grad
+        if prefetch is not None:
+            prefetch.replenish()
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:

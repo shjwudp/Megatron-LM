@@ -186,14 +186,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         FullyShardedDataParallelV2._validate_config(
             config, ddp_config, module, pg_collection, disable_bucketing
         )
+
         active_context = current_fully_shard_context()
         if config.overlap_moe_expert_parallel_comm and (
-            ddp_config.fsdp_grad_staging_on_compute
-            or (active_context is not None and active_context.grad_staging_on_compute_stream)
+            ddp_config.fsdp_rs_prefetch_window
+            or (active_context is not None and active_context.rs_prefetch is not None)
         ):
-            raise ValueError(
-                "Compute-stream gradient staging requires MoE EP overlap to be disabled."
-            )
+            raise ValueError("RS input prefetch requires MoE EP overlap to be disabled.")
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
@@ -296,7 +295,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     runtime_policy=RuntimePolicy(
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
-                        grad_staging_on_compute_stream=ddp_config.fsdp_grad_staging_on_compute,
+                        rs_prefetch_window=ddp_config.fsdp_rs_prefetch_window,
                     ),
                 )
             )

@@ -51,5 +51,11 @@ class RuntimePolicy:
     bypasses them. Discard the context if the recorded pass raises.
     """
 
-    grad_staging_on_compute_stream: bool = False
-    """Allocate packed reduction inputs on compute and release them with CUDA events."""
+    rs_prefetch_window: int = 0
+    """Number of gradient input buffers to prepare ahead on the inner reduction stream.
+    Zero disables prefetch. The first backward for each root records the reduction order.
+    """
+
+    def __post_init__(self) -> None:
+        if self.rs_prefetch_window < 0:
+            raise ValueError("rs_prefetch_window must be nonnegative.")
