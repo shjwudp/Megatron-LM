@@ -472,16 +472,6 @@ class FsdpParameterGroup:
             return False
         return buffer.is_rowwise_allocated
 
-    @property
-    def unsharded_storage_bytes(self) -> int:
-        """Conservative full gathered-weight capacity, excluding persistent compute shards."""
-        buffer = self._unsharded_model_weight
-        if buffer.is_alias_of(self.model_weight):
-            return 0
-        if isinstance(buffer, DBuffer):
-            return buffer.local_buffer.numel() * buffer.local_buffer.element_size()
-        return buffer.gathered_storage_bytes
-
     def unshard_parameters(self, phase: Phase | None = None) -> None:
         """Prepare this group's Parameters for the requested compute phase.
 
@@ -494,8 +484,6 @@ class FsdpParameterGroup:
         requested_phases = (Phase.FORWARD, Phase.BACKWARD) if phase is None else (phase,)
         missing_phases = tuple(p for p in requested_phases if p not in self._unshard_events)
         if not missing_phases:
-            # Retention preserves storage/readiness while reshard restores DTensor bindings.
-            self.bind_unsharded_parameters()
             return
 
         if self._model_weight_is_stale:
@@ -664,7 +652,6 @@ class FsdpParameterGroup:
                 destination.add_(grad)
             else:
                 destination.copy_(grad)
-            # The gradient producer and the final packing hook can use different streams.
             grad.record_stream(stream)
             fsdp_parameter.unsharded.grad = None
 

@@ -51,6 +51,11 @@ class DistributedDataParallelConfig:
        enabled. Defaults to 1, which means DistOpt is across entire DP domain.
     """
 
+    expert_num_distributed_optimizer_instances: Optional[int] = None
+    """Same as `num_distributed_optimizer_instances`, for experts; only MFSDP v2 supports a
+       different value. None is replaced with `num_distributed_optimizer_instances`.
+    """
+
     check_for_nan_in_grad: bool = False
     """
     If true, check for NaNs and Infs in gradients _before_ communication collective.
@@ -112,12 +117,6 @@ class DistributedDataParallelConfig:
 
     megatron_fsdp_version: int = 1
     """Megatron-FSDP implementation version. Valid values are 1 and 2."""
-
-    megatron_fsdp_weight_retention: bool = False
-    """Reuse MFSDP v2 gathered weights within its standard double-buffer window."""
-
-    megatron_fsdp_rs_window_budget_mib: int = 0
-    """Budget in MiB for MFSDP v2 unreduced-gradient windows; zero disables them."""
 
     overlap_outer_communication: bool = False
     """Overlap MFSDP v2's last-microbatch outer-DP gradient reduction with inner-DP
@@ -220,7 +219,8 @@ class DistributedDataParallelConfig:
     """Sharding strategy for the outer expert data-parallel group in MFSDP v2.
     Valid values are ``'no_shard'``, ``'optim'``, ``'optim_grads'``, and
     ``'optim_grads_params'``. None is replaced with
-    ``outer_dp_sharding_strategy`` during finalization.
+    ``outer_dp_sharding_strategy`` during finalization (``'no_shard'`` if only dense parameters
+    have an outer axis).
     """
 
     disable_symmetric_registration: bool = False
@@ -319,6 +319,9 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
+    fsdp_rs_window_size: int = 1
+    """Maximum number of microbatch gradients to combine per inner reduce-scatter."""
+
     fsdp_grad_staging_on_compute: bool = False
     """Stage packed gradient reduction inputs on the compute stream and release
     them using CUDA completion events. Requires Megatron-FSDP v2.
@@ -363,10 +366,22 @@ class DistributedDataParallelConfig:
 
     def _canonicalize(self) -> None:
         """Resolve local defaults and aliases after recipe edits."""
+        if self.expert_num_distributed_optimizer_instances is None:
+            self.expert_num_distributed_optimizer_instances = (
+                self.num_distributed_optimizer_instances
+            )
         if self.expert_data_parallel_sharding_strategy is None:
             self.expert_data_parallel_sharding_strategy = self.data_parallel_sharding_strategy
         if self.expert_outer_dp_sharding_strategy is None:
-            self.expert_outer_dp_sharding_strategy = self.outer_dp_sharding_strategy
+            # Experts without an outer axis cannot inherit a dense outer sharding strategy.
+            only_dense_outer = (
+                self.expert_num_distributed_optimizer_instances
+                <= 1
+                < self.num_distributed_optimizer_instances
+            )
+            self.expert_outer_dp_sharding_strategy = (
+                "no_shard" if only_dense_outer else self.outer_dp_sharding_strategy
+            )
         if self.megatron_fsdp_max_pool_double_buffer:
             self.fsdp_double_buffer = True
         if self.use_megatron_fsdp and self.megatron_fsdp_version == 1 and self.nccl_ub:
@@ -394,6 +409,15 @@ class DistributedDataParallelConfig:
                 raise ValueError(
                     f"{name} must be one of {list(_SHARDING_STRATEGIES)}, got {value!r}."
                 )
+        if (
+            self.expert_num_distributed_optimizer_instances is not None
+            and self.expert_num_distributed_optimizer_instances
+            != self.num_distributed_optimizer_instances
+            and not (self.use_megatron_fsdp and self.megatron_fsdp_version == 2)
+        ):
+            raise ValueError(
+                "expert_num_distributed_optimizer_instances can only differ with MFSDP v2."
+            )
         if self.use_megatron_fsdp and self.grad_reduce_in_fp32:
             if self.megatron_fsdp_main_grads_dtype != torch.float32:
                 raise ValueError(
@@ -412,24 +436,20 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
-        if self.megatron_fsdp_weight_retention:
-            if not self.use_megatron_fsdp or self.megatron_fsdp_version != 2:
-                raise ValueError("Weight retention requires Megatron-FSDP v2.")
-        if self.megatron_fsdp_rs_window_budget_mib < 0:
-            raise ValueError("megatron_fsdp_rs_window_budget_mib must be non-negative.")
-        if self.megatron_fsdp_rs_window_budget_mib > 0:
-            if not self.use_megatron_fsdp or self.megatron_fsdp_version != 2:
-                raise ValueError("RS windows require Megatron-FSDP v2.")
         if self.overlap_outer_communication:
             if not self.use_megatron_fsdp:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
 
-        if self.fsdp_grad_staging_on_compute and not (
+        if self.fsdp_rs_window_size < 1:
+            raise ValueError("The FSDP RS window size must be positive.")
+        if self.fsdp_rs_window_size > 1 and self.nccl_ub:
+            raise ValueError("FSDP RS windows require ordinary buffers.")
+        if (self.fsdp_grad_staging_on_compute or self.fsdp_rs_window_size > 1) and not (
             self.use_megatron_fsdp and self.megatron_fsdp_version == 2
         ):
-            raise ValueError("fsdp_grad_staging_on_compute requires Megatron-FSDP v2.")
+            raise ValueError("FSDP gradient staging and RS windows require Megatron-FSDP v2.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

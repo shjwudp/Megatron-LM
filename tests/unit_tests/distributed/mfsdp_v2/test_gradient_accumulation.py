@@ -255,11 +255,15 @@ def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtyp
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "graph"])
-@pytest.mark.parametrize("stage_on_compute", [False, True], ids=["inner", "compute"])
+@pytest.mark.parametrize(
+    "stage_on_compute,window_size",
+    [(False, 1), (True, 1), (True, 2)],
+    ids=["inner", "compute", "window"],
+)
 def test_gradient_staging_matches_reference(
-    distributed_setup, monkeypatch, capture, stage_on_compute
+    distributed_setup, monkeypatch, capture, stage_on_compute, window_size
 ):
-    """Delayed RS and allocator reuse preserve mixed-group gradients and optimizer updates."""
+    """Staging and windows preserve mixed-group gradients and optimizer updates."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = nn.Sequential(*(MixedLayer(device) for _ in range(3)))
@@ -267,7 +271,9 @@ def test_gradient_staging_matches_reference(
     with fully_shard_context(
         FsdpContext(
             device=device,
-            runtime_policy=RuntimePolicy(grad_staging_on_compute_stream=stage_on_compute),
+            runtime_policy=RuntimePolicy(
+                grad_staging_on_compute_stream=stage_on_compute, rs_window_size=window_size
+            ),
             gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
         )
     ) as context:
@@ -294,9 +300,9 @@ def test_gradient_staging_matches_reference(
     stream = torch.cuda.Stream(device)
     allocation_stream = stream if stage_on_compute else context.inner_reduction_stream
 
-    def checked_allocate(group):
+    def checked_allocate(group, **kwargs):
         assert torch.cuda.current_stream(device) == allocation_stream
-        return allocate_partial_grad_buffer(group)
+        return allocate_partial_grad_buffer(group, **kwargs)
 
     def delayed_reduce(group, partial_grad):
         torch.cuda._sleep(1_000_000)
@@ -322,7 +328,7 @@ def test_gradient_staging_matches_reference(
             for _ in range(8):
                 torch.empty(64, device=device).fill_(1.0e6)
         context.finish_grad_sync()
-        assert not context._pending_grad_buffers
+        assert not context.rs_inputs and not context._pending_grad_buffers
         optimizer.step()
         return torch.stack(losses)
 

@@ -19,7 +19,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from typing import cast
 from weakref import ref
 
@@ -32,7 +31,8 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode, _OpenGradWindow
 from .countdown import Countdown
-from .execution_order import ExecutionAction, ExecutionEvent, ExecutionOrderView
+from .dbuffer import DBuffer
+from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
     FsdpParameter,
@@ -44,20 +44,6 @@ from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
-
-
-@dataclass
-class _GradStaging:
-    """Collect the inputs retired together after one module's reductions."""
-
-    context: FsdpContext
-    inputs: list[tuple[torch.Tensor, torch.cuda.Stream]] = field(default_factory=list)
-    prepared: bool = False
-
-    def prepare(self) -> None:
-        if not self.prepared:
-            self.context.release_grad_buffers(keep=1)
-            self.prepared = True
 
 
 class FsdpModule:
@@ -190,8 +176,7 @@ class FsdpModule:
 
         Without input gradients, PyTorch's module hook fires before internal
         backward. Defer that case to autograd completion instead.
-        Custom schedulers call context.post_microbatch() after each microbatch's backward
-        and context.post_backward() once after the complete schedule, including delayed wgrad.
+        Custom schedulers must call context.post_backward() after each microbatch's backward.
         """
 
         def grad_checking_post_backward_hook(module, grad_input, _grad_output):
@@ -297,11 +282,17 @@ class FsdpModule:
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
 
-        # TODO: Recomputation gathers MXFP8 rowwise planes on demand, because backward
-        # prefetch gathers only columnwise planes. Thw two planes can be prefetched at once.
-        self.unshard(
-            Phase.FORWARD, prefetch=not is_recomputing and not context.is_recording_execution_order
-        )
+        if context.is_recording_execution_order:
+            # Recomputation is recorded as a forward event too, so later passes prefetch
+            # the planes it needs.
+            context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.FORWARD))
+            prefetch = False
+        elif context.prefetch_order is PrefetchOrder.RECORDED:
+            prefetch = True
+        else:
+            # A REGISTRATION order has no recomputation events.
+            prefetch = not is_recomputing
+        self.unshard(Phase.FORWARD, prefetch=prefetch)
 
     def unshard(self, phase: Phase | None = None, prefetch: bool = False) -> None:
         """Unshard this FsdpModule's parameter groups immediately.
@@ -318,24 +309,6 @@ class FsdpModule:
         before this when ``self.is_root()``; the automatic forward path
         performs that root sync in ``pre_forward()`` immediately before this.
         """
-        context = self.context
-        prefetch = prefetch and context.training and not context.is_recording_execution_order
-        if prefetch and phase not in (Phase.FORWARD, Phase.BACKWARD):
-            raise ValueError(f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}.")
-        self._execution_event(ExecutionAction.UNSHARD, phase=phase)
-        order = None
-        if (
-            context.training
-            and not context.is_recording_execution_order
-            and (prefetch or context.prefetch_order is PrefetchOrder.RECORDED)
-        ):
-            order = context.prefetch_order_view
-            event = ExecutionEvent(cast(nn.Module, self), phase)
-            if order.peek() != event:
-                raise RuntimeError(
-                    "FSDP module calls diverged from the expected prefetch order "
-                    f"at position {order.position}: expected {order.peek()}, got {event}."
-                )
         with self._nvtx_range("unshard"):
             compute_stream = self.context.current_stream()
             self._unshard_parameter_groups(phase)
@@ -345,21 +318,28 @@ class FsdpModule:
                 for group in self._parameter_groups:
                     group.wait_for_unshard(phase)
 
-            if order is None:
+            if not prefetch:
                 return
-            if prefetch:
-                size = (
-                    self._schedule_policy.forward_prefetch_size
-                    if phase is Phase.FORWARD
-                    else self._schedule_policy.backward_prefetch_size
+            match phase:
+                case Phase.FORWARD:
+                    prefetch_size = self._schedule_policy.forward_prefetch_size
+                case Phase.BACKWARD:
+                    prefetch_size = self._schedule_policy.backward_prefetch_size
+                case _:
+                    raise ValueError(
+                        f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
+                    )
+            order = self.context.execution_order
+            event = ExecutionEvent(cast(nn.Module, self), phase)
+            if order.peek() != event:
+                raise RuntimeError(
+                    "FSDP module calls diverged from the expected execution order "
+                    f"at position {order.position}: expected {order.peek()}, got {event}."
                 )
-                self._prefetch_parameter_groups(order, size)
-            order.advance()
+            self._prefetch_parameter_groups(order, prefetch_size)
 
-    def _prefetch_parameter_groups(
-        self, order: ExecutionOrderView, prefetch_size: int | None
-    ) -> None:
-        """Gather speculative successors without consuming logical execution events."""
+    def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
+        """Prefetch successors of the current event and advance once."""
         prefetched_size = 0
         for next_event in order.successors():
             if prefetch_size is not None and prefetched_size >= prefetch_size:
@@ -369,6 +349,7 @@ class FsdpModule:
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
+        order.advance()
 
     def _unshard_parameter_groups(self, phase: Phase | None) -> None:
         """Ask each group to gather missing weights on the all-gather stream."""
@@ -396,44 +377,39 @@ class FsdpModule:
             self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
-    def reshard(self, *, force: bool = False) -> None:
+    def reshard(self) -> None:
         """Bind sharded parameters and release full parameter storage."""
         with self._nvtx_range("reshard"):
             self.bind_sharded_parameters()
-            self.release_unsharded_storage(force=force)
+            self.release_unsharded_storage()
 
     def bind_sharded_parameters(self) -> None:
         """Install sharded parameter references without changing storage."""
         for group in self._parameter_groups:
             group.bind_sharded_parameters()
 
-    def release_unsharded_storage(self, *, force: bool = False) -> None:
+    def release_unsharded_storage(self) -> None:
         """Free full parameter storage after compute without changing bindings."""
         with self._nvtx_range("release_unsharded_storage"):
-            self._release_unsharded_storage(force=force)
+            self._release_unsharded_storage()
 
-    def _release_unsharded_storage(
-        self, *, rowwise_only: bool = False, force: bool = False
-    ) -> None:
+    def _release_unsharded_storage(self, *, rowwise_only: bool = False) -> None:
         """Select and release gathered storage after the current compute finishes."""
-        if not force:
-            event = self._execution_event(ExecutionAction.RESHARD, rowwise_only=rowwise_only)
-            if event is not None and self.context.retain_mask.get(event.event_id, False):
-                return
         if rowwise_only:
             groups_to_release = tuple(
                 group for group in self._parameter_groups if group.is_rowwise_unsharded
             )
         else:
             groups_to_release = self._parameter_groups
-        if groups_to_release:
-            allgather_stream = self.context.allgather_stream
-            allgather_stream.wait_stream(self.context.current_stream())
-            # Release on the all-gather stream where unsharded storage was allocated,
-            # so no record_stream() call is required for the storage.
-            with torch.cuda.stream(allgather_stream):
-                for group in groups_to_release:
-                    group.release_unsharded_storage(rowwise_only=rowwise_only)
+        if not groups_to_release:
+            return
+        allgather_stream = self.context.allgather_stream
+        allgather_stream.wait_stream(self.context.current_stream())
+        # Release on the all-gather stream where unsharded storage was allocated,
+        # so no record_stream() call is required for the storage.
+        with torch.cuda.stream(allgather_stream):
+            for group in groups_to_release:
+                group.release_unsharded_storage(rowwise_only=rowwise_only)
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
@@ -454,6 +430,8 @@ class FsdpModule:
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
         context = self.context
+        if context.is_recording_execution_order:
+            context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.BACKWARD))
         if self.is_root():
             context.begin_autograd_backward()
             context.pre_backward()
@@ -469,7 +447,7 @@ class FsdpModule:
         torch.cuda.nvtx.range_pop()
 
     def post_accumulate_grad(self) -> None:
-        """Pack completed gradients and submit reductions at the planned boundary."""
+        """Pack completed gradients and immediately launch their reductions."""
         self.context.validate_grad_sync()
         self._reduce_gradient_groups()
 
@@ -483,31 +461,31 @@ class FsdpModule:
         with self._nvtx_range("reduce_gradients"):
             context = self.context
             inner_reduction_stream = context.inner_reduction_stream
+            current_stream = context.current_stream()
             finalizes_outer = (
                 context.gradient_finalization_mode is not GradientFinalizationMode.SKIP_OUTER
             )
-            event = (
-                self._execution_event(ExecutionAction.GRAD_READY, finalizes_outer=finalizes_outer)
-                if context.rs_window_budget_bytes
-                else None
-            )
-            if event is not None and context.rs_plan is None:
-                raise RuntimeError("An FSDP replay started before the RS window was compiled.")
-
-            staging = _GradStaging(context) if context.grad_staging_on_compute_stream else None
-            for index, group in enumerate(self._parameter_groups):
+            buffers = []
+            for group in self._parameter_groups:
                 if not group.requires_grad:
                     continue
 
-                end = context.rs_plan.get((event.event_id, index)) if event is not None else None
-                if end is not None:
-                    self._accumulate_rs_window(group, flush=end == event.event_id, staging=staging)
-                    if end != event.event_id:
-                        continue
-                elif group.requires_inner_reduction:
-                    self._reduce_inner_gradients(group, staging)
-                else:
+                if not group.requires_inner_reduction:
                     self._accumulate_local_gradients(group)
+                elif context.rs_window_size > 1:
+                    submitted = self._accumulate_rs_window(group, finalizes_outer=finalizes_outer)
+                    if submitted is None:
+                        continue
+                    buffers.append(submitted)
+                elif context.grad_staging_on_compute_stream:
+                    if not buffers:
+                        # Leave room for this module within the two-batch limit.
+                        context.release_grad_buffers(keep=1)
+                    partial_grad = group.allocate_partial_grad_buffer()
+                    self._reduce_inner_gradients(group, partial_grad)
+                    buffers.append((partial_grad.local_buffer, current_stream))
+                else:
+                    self._reduce_inner_gradients(group)
 
                 if not finalizes_outer:
                     continue
@@ -520,45 +498,41 @@ class FsdpModule:
                     context.outer_reduction_stream.wait_stream(inner_reduction_stream)
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
-            if staging is not None and staging.inputs:
-                context.retain_grad_buffers(staging.inputs)
+            if buffers:
+                context.retain_grad_buffers(buffers)
 
     def _accumulate_rs_window(
-        self, group: FsdpParameterGroup, *, flush: bool, staging: _GradStaging | None = None
-    ) -> None:
+        self, group: FsdpParameterGroup, *, finalizes_outer: bool
+    ) -> tuple[torch.Tensor, torch.cuda.Stream] | None:
+        """Pack one contribution and submit on the count limit or final backward."""
         context = self.context
         current_stream = context.current_stream()
-        inner_stream = context.inner_reduction_stream
         saved = context.rs_inputs.get(group)
         if saved is None:
-            if flush:
-                raise RuntimeError("An RS window reached its flush without a pending input.")
-            if staging is None:
-                allocation_stream = inner_stream
-                with torch.cuda.stream(inner_stream):
-                    partial_grad = group.allocate_partial_grad_buffer(dtype=group.main_grad.dtype)
-                current_stream.wait_stream(inner_stream)
-            else:
-                staging.prepare()
-                allocation_stream = current_stream
-                partial_grad = group.allocate_partial_grad_buffer(dtype=group.main_grad.dtype)
+            context.release_grad_buffers(keep=1)
+            partial_grad = group.allocate_partial_grad_buffer(dtype=group.main_grad.dtype)
+            allocation_stream = current_stream
+            count = 1
         else:
-            partial_grad, ready, allocation_stream = saved
+            partial_grad, count, ready, allocation_stream = saved
+            count += 1
             current_stream.wait_event(ready)
         group.copy_gradients_to_partial_buffer(partial_grad, accumulate=saved is not None)
-        if flush:
-            if staging is not None:
-                staging.prepare()
-            inner_stream.wait_stream(current_stream)
-            with torch.cuda.stream(inner_stream):
-                group.reduce_inner_gradients(partial_grad.cast(group.grad_comm_dtype))
-            if staging is not None:
-                staging.inputs.append((partial_grad.local_buffer, allocation_stream))
-            del context.rs_inputs[group]
-        else:
+
+        if not finalizes_outer and count < context.rs_window_size:
             context.rs_inputs[group] = _OpenGradWindow(
-                partial_grad, current_stream.record_event(), allocation_stream
+                partial_grad, count, current_stream.record_event(), allocation_stream
             )
+            return None
+
+        context.release_grad_buffers(keep=1)
+        inner_stream = context.inner_reduction_stream
+        inner_stream.wait_stream(current_stream)
+        with torch.cuda.stream(inner_stream):
+            group.reduce_inner_gradients(partial_grad.cast(group.grad_comm_dtype))
+        if saved is not None:
+            del context.rs_inputs[group]
+        return partial_grad.local_buffer, allocation_stream
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""
@@ -572,62 +546,24 @@ class FsdpModule:
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
     def _reduce_inner_gradients(
-        self, group: FsdpParameterGroup, staging: _GradStaging | None = None
+        self, group: FsdpParameterGroup, partial_grad: DBuffer | None = None
     ) -> None:
-        """Pack gradients and enqueue inner reduction."""
+        """Pack gradients and enqueue inner reduction.
+
+        A caller-provided input is allocated on the compute stream and must stay alive
+        until the reduction finishes. Allocate on the reduction stream by default.
+        """
         context = self.context
         current_stream = context.current_stream()
         inner_reduction_stream = context.inner_reduction_stream
-        if staging is None:
+        if partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
                 partial_grad = group.allocate_partial_grad_buffer()
             current_stream.wait_stream(inner_reduction_stream)
-        else:
-            staging.prepare()
-            partial_grad = group.allocate_partial_grad_buffer()
-            staging.inputs.append((partial_grad.local_buffer, current_stream))
         group.copy_gradients_to_partial_buffer(partial_grad)
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
-
-    def _execution_event(
-        self,
-        action: ExecutionAction,
-        *,
-        phase: Phase | None = None,
-        rowwise_only: bool = False,
-        finalizes_outer: bool = False,
-    ) -> ExecutionEvent | None:
-        """Record a request or validate replay before its physical storage operation."""
-        context = self.context
-        if not context.training or context.prefetch_order is not PrefetchOrder.RECORDED:
-            return None
-        recording = context.is_recording_execution_order
-        event = ExecutionEvent(
-            cast(nn.Module, self),
-            phase if action is ExecutionAction.UNSHARD else self.phase,
-            action,
-            rowwise_only=rowwise_only,
-            finalizes_outer=finalizes_outer,
-            unsharded_bytes=(
-                sum(group.unsharded_storage_bytes for group in self.parameter_groups)
-                if recording and action is not ExecutionAction.GRAD_READY
-                else None
-            ),
-        )
-        if recording:
-            context.execution_order.record_event(event, device=context.allgather_stream.device)
-            return None
-        order = context.execution_order_view
-        expected = None if order is None else order.peek()
-        if expected != event:
-            raise RuntimeError(
-                "FSDP module calls diverged from the recorded execution order: "
-                f"expected {expected}, got {event}."
-            )
-        order.advance()
-        return expected
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:
