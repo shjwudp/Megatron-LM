@@ -15,17 +15,22 @@
 """Shared runtime state for Megatron-FSDP modules."""
 
 import enum
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from weakref import WeakKeyDictionary
+from typing import TYPE_CHECKING
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import torch
 from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .phase import Phase
-from .rs_prefetch import ReduceScatterPrefetch
 from .runtime_policy import PrefetchOrder, RuntimePolicy
+
+if TYPE_CHECKING:
+    from .dbuffer import DBuffer
+    from .parameter_group import FsdpParameterGroup
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -132,11 +137,15 @@ class FsdpContext:
         # Outer all-gather separation is not implemented yet; the outer option
         # currently affects only reduction.
         self.inner_reduction_stream = torch.cuda.Stream(device)
-        self.rs_prefetch = (
-            ReduceScatterPrefetch(runtime_policy.rs_prefetch_window, self.inner_reduction_stream)
-            if runtime_policy.rs_prefetch_window
-            else None
+        self.rs_prefetch_window = runtime_policy.rs_prefetch_window
+        self._rs_orders: WeakKeyDictionary[nn.Module, list[ReferenceType[FsdpParameterGroup]]] = (
+            WeakKeyDictionary()
         )
+        self._rs_recording: tuple[nn.Module, list[ReferenceType[FsdpParameterGroup]]] | None = None
+        self._rs_remaining: Iterator[ReferenceType[FsdpParameterGroup]] | None = None
+        self._rs_pending: deque[
+            tuple[ReferenceType[FsdpParameterGroup], DBuffer, torch.cuda.Event]
+        ] = deque()
         self.allgather_stream = (
             torch.cuda.Stream(device)
             if overlap_allgather_reduction
@@ -295,18 +304,59 @@ class FsdpContext:
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
         # Sibling roots share one prefetch window and autograd completion callback.
-        if (
-            root is not None
-            and self.rs_prefetch is not None
-            and not self._post_backward_hook_registered
-        ):
-            self.rs_prefetch.begin(root)
+        if root is not None and self.rs_prefetch_window and not self._post_backward_hook_registered:
+            order = self._rs_orders.get(root)
+            if order is None:
+                self._rs_recording = (root, [])
+            elif order:
+                self._rs_remaining = iter(order)
+                self.prefetch_rs_inputs()
+
+    def take_prefetched_rs_input(
+        self, group: "FsdpParameterGroup"
+    ) -> "tuple[DBuffer, torch.cuda.Event] | None":
+        """Record the group during warmup or consume its prefetched input."""
+        if self._rs_recording is not None:
+            self._rs_recording[1].append(ref(group))
+        if self._rs_pending:
+            if self._rs_pending[0][0]() is group:
+                _, buffer, ready = self._rs_pending.popleft()
+                return buffer, ready
+            # Use demand allocation for the rest of this backward if the order changes.
+            self._discard_rs_prefetch()
+        return None
+
+    def prefetch_rs_inputs(self) -> None:
+        """Fill the bounded input queue on the stream that owns the buffers."""
+        if self._rs_remaining is None:
+            return
+        stream = self.inner_reduction_stream
+        with torch.cuda.stream(stream):
+            while len(self._rs_pending) < self.rs_prefetch_window:
+                group_ref = next(self._rs_remaining, None)
+                if group_ref is None:
+                    self._rs_remaining = None
+                    break
+                group = group_ref()
+                if group is not None:
+                    buffer = group.allocate_partial_grad_buffer()
+                    self._rs_pending.append((group_ref, buffer, stream.record_event()))
+
+    def _discard_rs_prefetch(self) -> None:
+        self._rs_remaining = None
+        if self._rs_pending:
+            with torch.cuda.stream(self.inner_reduction_stream):
+                self._rs_pending.clear()
 
     def post_backward(self) -> None:
         """Finish backward cleanup and synchronize gradients when finalization is enabled."""
         self._run_delayed_post_backward_callbacks()
-        if self.rs_prefetch is not None:
-            self.rs_prefetch.finish()
+        if self._rs_recording is not None:
+            root, order = self._rs_recording
+            self._rs_orders[root] = order
+            self._rs_recording = None
+        if self.rs_prefetch_window:
+            self._discard_rs_prefetch()
         self._recording_execution_order = False
         # Standalone training can call optimizer.step() immediately after backward.
         # Wait for reductions on the last microbatch; earlier microbatches keep

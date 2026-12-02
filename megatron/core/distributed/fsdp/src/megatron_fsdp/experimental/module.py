@@ -502,8 +502,7 @@ class FsdpModule:
         context = self.context
         current_stream = context.current_stream()
         inner_reduction_stream = context.inner_reduction_stream
-        prefetch = context.rs_prefetch
-        prepared = None if prefetch is None else prefetch.take(group)
+        prepared = context.take_prefetched_rs_input(group) if context.rs_prefetch_window else None
         if prepared is None:
             with torch.cuda.stream(inner_reduction_stream):
                 partial_grad = group.allocate_partial_grad_buffer()
@@ -517,8 +516,8 @@ class FsdpModule:
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
             del partial_grad
-        if prefetch is not None:
-            prefetch.replenish()
+        if context.rs_prefetch_window:
+            context.prefetch_rs_inputs()
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:

@@ -190,7 +190,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         active_context = current_fully_shard_context()
         if config.overlap_moe_expert_parallel_comm and (
             ddp_config.fsdp_rs_prefetch_window
-            or (active_context is not None and active_context.rs_prefetch is not None)
+            or (active_context is not None and active_context.rs_prefetch_window)
         ):
             raise ValueError("RS input prefetch requires MoE EP overlap to be disabled.")
 
