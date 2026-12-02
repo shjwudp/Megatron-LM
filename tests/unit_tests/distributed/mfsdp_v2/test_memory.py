@@ -110,6 +110,35 @@ def test_grad_buffer_release_orders_reuse_on_allocation_stream(distributed_setup
     torch.testing.assert_close(replacement, torch.full_like(replacement, -9.0), rtol=0, atol=0)
 
 
+def test_gradient_packing_protects_the_source_allocation(distributed_setup):
+    """Keep a gradient live while another stream packs it and its producer reuses memory."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Linear(4096, 1, bias=False, device=device)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_default_placements())
+    (group,) = model.parameter_groups
+    (parameter,) = group.fsdp_parameters
+    producer = torch.cuda.Stream(device)
+    packer = torch.cuda.Stream(device)
+    with torch.cuda.stream(producer):
+        parameter.unsharded.grad = torch.full_like(parameter.unsharded, 7.0)
+        packed = group.allocate_partial_grad_buffer()
+    packer.wait_stream(producer)
+    with torch.cuda.stream(packer):
+        torch.cuda._sleep(10_000_000)
+        group.copy_gradients_to_partial_buffer(packed)
+
+    # Use the same allocation size on the source stream while the packing read is queued.
+    with torch.cuda.stream(producer):
+        replacements = [torch.full_like(parameter.unsharded, -9.0) for _ in range(8)]
+    torch.cuda.current_stream(device).wait_stream(packer)
+    torch.cuda.current_stream(device).wait_stream(producer)
+    result = packed.get_tensor_view(0)
+    torch.testing.assert_close(result, torch.full_like(result, 7.0), rtol=0, atol=0)
+    del replacements
+
+
 def test_shared_layer_releases_storage(distributed_setup):
     """Release weights per invocation while accumulating gradients from both uses."""
     device = distributed_setup.device

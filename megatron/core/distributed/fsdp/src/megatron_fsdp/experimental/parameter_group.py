@@ -642,8 +642,12 @@ class FsdpParameterGroup:
 
     def copy_gradients_to_partial_buffer(self, partial_grad: DBuffer) -> None:
         """Pack full local gradients on compute into the reduce-scatter input buffer."""
+        stream = torch.cuda.current_stream(partial_grad.device)
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            partial_grad.get_tensor_view(index).copy_(fsdp_parameter.unsharded.grad)
+            grad = fsdp_parameter.unsharded.grad
+            partial_grad.get_tensor_view(index).copy_(grad)
+            # The packing stream can differ from the one that produced this gradient.
+            grad.record_stream(stream)
             fsdp_parameter.unsharded.grad = None
 
     def accumulate_local_gradients(self) -> None:
