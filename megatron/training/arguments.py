@@ -907,10 +907,13 @@ def validate_args(args, defaults={}):
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
 
-    if getattr(args, "fsdp_grad_staging_on_compute", False) and not (
+    if (
+        getattr(args, "fsdp_grad_staging_on_compute", False)
+        or getattr(args, "fsdp_rs_window_size", 1) > 1
+    ) and not (
         args.use_megatron_fsdp and args.megatron_fsdp_version == 2 and not args.use_torch_fsdp2
     ):
-        raise ValueError("--fsdp-grad-staging-on-compute requires Megatron-FSDP v2.")
+        raise ValueError("FSDP gradient staging and RS windows require Megatron-FSDP v2.")
 
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
@@ -3023,6 +3026,13 @@ def _add_distributed_args(parser):
                        help='Use distributed optimizer.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
+    group.add_argument(
+        "--fsdp-rs-window-size",
+        type=int,
+        default=1,
+        help="Maximum microbatch gradients to accumulate per parameter group before inner "
+        "reduce-scatter. Values above 1 enable compute-stream gradient staging.",
+    )
     group.add_argument(
         "--fsdp-grad-staging-on-compute",
         action="store_true",

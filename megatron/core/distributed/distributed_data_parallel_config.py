@@ -319,6 +319,9 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
+    fsdp_rs_window_size: int = 1
+    """Maximum number of microbatch gradients to combine per inner reduce-scatter."""
+
     fsdp_grad_staging_on_compute: bool = False
     """Stage packed gradient reduction inputs on the compute stream and release
     them using CUDA completion events. Requires Megatron-FSDP v2.
@@ -439,10 +442,14 @@ class DistributedDataParallelConfig:
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
 
-        if self.fsdp_grad_staging_on_compute and not (
+        if self.fsdp_rs_window_size < 1:
+            raise ValueError("The FSDP RS window size must be positive.")
+        if self.fsdp_rs_window_size > 1 and self.nccl_ub:
+            raise ValueError("FSDP RS windows require ordinary buffers.")
+        if (self.fsdp_grad_staging_on_compute or self.fsdp_rs_window_size > 1) and not (
             self.use_megatron_fsdp and self.megatron_fsdp_version == 2
         ):
-            raise ValueError("fsdp_grad_staging_on_compute requires Megatron-FSDP v2.")
+            raise ValueError("FSDP gradient staging and RS windows require Megatron-FSDP v2.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

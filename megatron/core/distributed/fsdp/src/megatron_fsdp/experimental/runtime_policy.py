@@ -53,3 +53,6 @@ class RuntimePolicy:
 
     grad_staging_on_compute_stream: bool = False
     """Allocate packed reduction inputs on compute and release them with CUDA events."""
+
+    rs_window_size: int = 1
+    """Maximum microbatch contributions per inner RS for each parameter group."""

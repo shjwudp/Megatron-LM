@@ -29,7 +29,7 @@ from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
-from .context import FsdpContext, GradientFinalizationMode
+from .context import FsdpContext, GradientFinalizationMode, _OpenGradWindow
 from .countdown import Countdown
 from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
@@ -461,6 +461,10 @@ class FsdpModule:
         with self._nvtx_range("reduce_gradients"):
             context = self.context
             inner_reduction_stream = context.inner_reduction_stream
+            current_stream = context.current_stream()
+            finalizes_outer = (
+                context.gradient_finalization_mode is not GradientFinalizationMode.SKIP_OUTER
+            )
             buffers = []
             for group in self._parameter_groups:
                 if not group.requires_grad:
@@ -468,17 +472,22 @@ class FsdpModule:
 
                 if not group.requires_inner_reduction:
                     self._accumulate_local_gradients(group)
+                elif context.rs_window_size > 1:
+                    submitted = self._accumulate_rs_window(group, finalizes_outer=finalizes_outer)
+                    if submitted is None:
+                        continue
+                    buffers.append(submitted)
                 elif context.grad_staging_on_compute_stream:
                     if not buffers:
                         # Leave room for this module within the two-batch limit.
                         context.release_grad_buffers(keep=1)
                     partial_grad = group.allocate_partial_grad_buffer()
                     self._reduce_inner_gradients(group, partial_grad)
-                    buffers.append(partial_grad.local_buffer)
+                    buffers.append((partial_grad.local_buffer, current_stream))
                 else:
                     self._reduce_inner_gradients(group)
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
+                if not finalizes_outer:
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
@@ -490,7 +499,40 @@ class FsdpModule:
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
             if buffers:
-                context.retain_grad_buffers(buffers, context.current_stream())
+                context.retain_grad_buffers(buffers)
+
+    def _accumulate_rs_window(
+        self, group: FsdpParameterGroup, *, finalizes_outer: bool
+    ) -> tuple[torch.Tensor, torch.cuda.Stream] | None:
+        """Pack one contribution and submit on the count limit or final backward."""
+        context = self.context
+        current_stream = context.current_stream()
+        saved = context.rs_inputs.get(group)
+        if saved is None:
+            context.release_grad_buffers(keep=1)
+            partial_grad = group.allocate_partial_grad_buffer(dtype=group.main_grad.dtype)
+            allocation_stream = current_stream
+            count = 1
+        else:
+            partial_grad, count, ready, allocation_stream = saved
+            count += 1
+            current_stream.wait_event(ready)
+        group.copy_gradients_to_partial_buffer(partial_grad, accumulate=saved is not None)
+
+        if not finalizes_outer and count < context.rs_window_size:
+            context.rs_inputs[group] = _OpenGradWindow(
+                partial_grad, count, current_stream.record_event(), allocation_stream
+            )
+            return None
+
+        context.release_grad_buffers(keep=1)
+        inner_stream = context.inner_reduction_stream
+        inner_stream.wait_stream(current_stream)
+        with torch.cuda.stream(inner_stream):
+            group.reduce_inner_gradients(partial_grad.cast(group.grad_comm_dtype))
+        if saved is not None:
+            del context.rs_inputs[group]
+        return partial_grad.local_buffer, allocation_stream
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""

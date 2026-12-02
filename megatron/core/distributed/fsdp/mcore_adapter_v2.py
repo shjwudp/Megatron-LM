@@ -189,6 +189,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         active_context = current_fully_shard_context()
         if config.overlap_moe_expert_parallel_comm and (
             ddp_config.fsdp_grad_staging_on_compute
+            or ddp_config.fsdp_rs_window_size > 1
             or (active_context is not None and active_context.grad_staging_on_compute_stream)
         ):
             raise ValueError(
@@ -297,6 +298,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
                         grad_staging_on_compute_stream=ddp_config.fsdp_grad_staging_on_compute,
+                        rs_window_size=ddp_config.fsdp_rs_window_size,
                     ),
                 )
             )
