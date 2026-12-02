@@ -15,22 +15,22 @@
 """Shared runtime state for Megatron-FSDP modules."""
 
 import enum
-from collections.abc import Callable, Iterator, Mapping
+from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from weakref import WeakKeyDictionary
 
 import torch
 from torch import nn
 
-from .execution_order import ExecutionAction, ExecutionEvent, ExecutionOrder, ExecutionOrderView
-from .gradient_window import build_rs_plan
+from .execution_order import ExecutionEvent, ExecutionOrder
 from .phase import Phase
 from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 if TYPE_CHECKING:
     from .dbuffer import DBuffer
-    from .parameter_group import FsdpParameterGroup
+    from .module import FsdpModule
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -57,6 +57,23 @@ class GradientFinalizationMode(enum.Enum):
     """Launch outer reduction and wait for all gradient reductions at autograd completion."""
 
 
+class _OpenGradWindow(NamedTuple):
+    """Packed inputs for the communication groups of one FSDP module."""
+
+    buffers: tuple["DBuffer", ...]
+    count: int
+    ready: torch.cuda.Event
+    allocation_stream: torch.cuda.Stream
+
+
+class _GradReductionInputs(NamedTuple):
+    """Inputs and their last-consumer event, owned by the allocation stream."""
+
+    buffers: tuple[torch.Tensor, ...]
+    done: torch.cuda.Event
+    allocation_stream: torch.cuda.Stream
+
+
 class FsdpContext:
     """Runtime stream and prefetch state shared by FSDP roots constructed together."""
 
@@ -69,14 +86,13 @@ class FsdpContext:
     use_symmetric_memory: bool
     # Prefetch uses construction order unless execution-order recording is enabled.
     execution_order: ExecutionOrder
+    prefetch_order: PrefetchOrder
     # Topology metadata must not keep modules alive after construction.
     _roots: WeakKeyDictionary[nn.Module, None]
     # Names are relative to each FSDP root and absent until finalization.
     _module_names: WeakKeyDictionary[nn.Module, str]
-    # The optimizer runs on the current stream and must wait for reductions on
-    # this context's reduce-scatter stream. Each context owns its own stream, so
-    # independent roots sharing a context need only one completion callback.
-    _post_autograd_hook_registered: bool
+    # Shared by all roots in this context until the autograd engine completes backward.
+    _autograd_backward_started: bool
 
     def __init__(
         self,
@@ -86,8 +102,6 @@ class FsdpContext:
         gradient_finalization_mode: GradientFinalizationMode = (
             GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
         ),
-        *,
-        rs_window_budget_bytes: int = 0,
     ) -> None:
         """Create rank-local runtime state for FSDP modules on ``device``.
 
@@ -104,8 +118,6 @@ class FsdpContext:
             gradient_finalization_mode: Initial mode restored when a gradient-finalization
                 scope exits. The default waits automatically; callers that own the wait
                 can select REDUCE_OUTER and call finish_grad_sync() after backward.
-            rs_window_budget_bytes: Buffer budget for grouping inner reduce-scatters. Zero
-                reduces each contribution as soon as it is ready.
         """
         overlap_allgather_reduction = runtime_policy.overlap_allgather_reduction
         overlap_outer_communication = runtime_policy.overlap_outer_communication
@@ -113,28 +125,21 @@ class FsdpContext:
             device = torch.device("cuda", torch.cuda.current_device())
         if device.type != "cuda":
             raise ValueError(f"FsdpContext requires a CUDA device, got {device}.")
-        if rs_window_budget_bytes < 0:
-            raise ValueError("The FSDP reduce-scatter window budget must be nonnegative.")
-        if rs_window_budget_bytes and (
-            runtime_policy.prefetch_order is not PrefetchOrder.RECORDED
-            or runtime_policy.autograd_completes_execution
-            or runtime_policy.use_symmetric_memory
-        ):
-            raise ValueError("RS windows require recorded, caller-completed, ordinary buffers.")
 
         self._gradient_finalization_mode = gradient_finalization_mode
-        self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
-        self.prefetch_order = runtime_policy.prefetch_order
+        self.rs_window_size = runtime_policy.rs_window_size
+        if self.rs_window_size < 1:
+            raise ValueError("The RS window size must be positive.")
+        if self.rs_window_size > 1 and self.use_symmetric_memory:
+            raise ValueError("RS windows require ordinary buffers.")
+        self.grad_staging_on_compute_stream = runtime_policy.grad_staging_on_compute_stream
+        self.rs_inputs: dict[FsdpModule, _OpenGradWindow] = {}
         self.execution_order = ExecutionOrder()
-        self.retain_mask: Mapping[int, bool] = {}
-        self.rs_window_budget_bytes = rs_window_budget_bytes
-        self.rs_plan: Mapping[tuple[int, int], int] | None = None
-        self.rs_inputs: dict[FsdpParameterGroup, tuple[DBuffer, torch.cuda.Event]] = {}
-        self._execution_order_view: ExecutionOrderView | None = None
-        self._prefetch_order_view: ExecutionOrderView | None = None
+        self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
-        self._post_autograd_hook_registered = False
+        self._autograd_backward_started = False
+        self._pending_grad_buffers: deque[_GradReductionInputs] = deque()
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
         ] = []
@@ -177,31 +182,9 @@ class FsdpContext:
         return self._is_finalized
 
     @property
-    def training(self) -> bool:
-        """Whether any FSDP root is in training mode."""
-        return any(root.training for root in self._roots)
-
-    @property
     def is_recording_execution_order(self) -> bool:
         """Whether module calls are being recorded for subsequent prefetching."""
-        return self._recording_execution_order and self.training
-
-    @property
-    def execution_order_view(self) -> ExecutionOrderView | None:
-        """The complete recorded U/R sequence, consumed without wrapping."""
-        view = self._execution_order_view
-        if view is not None and view.source is not self.execution_order:
-            raise RuntimeError("The recorded FSDP execution order was replaced.")
-        return view
-
-    @property
-    def prefetch_order_view(self) -> ExecutionOrderView:
-        """Independent unshard hints for speculative prefetch."""
-        view = self._prefetch_order_view
-        if view is None or view.source is not self.execution_order:
-            view = self.execution_order.view(action=ExecutionAction.UNSHARD)
-            self._prefetch_order_view = view
-        return view
+        return self._recording_execution_order
 
     def register_module(self, module: nn.Module) -> None:
         """Register a module after its FSDP initialization completes in this context."""
@@ -235,11 +218,6 @@ class FsdpContext:
         if not self._recording_execution_order:
             for root in reversed(list(self._roots)):
                 _collect_backward_order(root, registered_modules, self.execution_order)
-
-        if self.prefetch_order is PrefetchOrder.RECORDED and any(
-            not module._schedule_policy.register_hooks for module in self._module_names
-        ):
-            raise ValueError("Recorded FSDP execution requires ordinary module hooks.")
 
         self._registered_modules.clear()
         self.parameter_to_owner = None
@@ -275,8 +253,7 @@ class FsdpContext:
         Use SKIP_OUTER while accumulating gradients across backward calls. For the last
         backward before the optimizer step, use REDUCE_OUTER_AND_WAIT for automatic
         completion, or REDUCE_OUTER and call finish_grad_sync() after all backward work,
-        including backward_dw(). Inner reduction runs in every mode; post_backward()
-        closes model execution and clears remaining gathered weights independently.
+        including backward_dw(). Inner reduction and weight cleanup run in every mode.
 
         Outside a scope, backward uses the mode selected at context construction.
         Wrap both forward and backward. The scope itself does not launch reductions
@@ -302,7 +279,7 @@ class FsdpContext:
         """Require a caller-owned wait or a pending autograd completion callback."""
         if (
             self._gradient_finalization_mode is not GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            or self._post_autograd_hook_registered
+            or self._autograd_backward_started
         ):
             return
         raise RuntimeError(
@@ -313,7 +290,7 @@ class FsdpContext:
         )
 
     def finish_grad_sync(self) -> None:
-        """Wait on submitted gradient reductions without ending model execution.
+        """Reshard remaining weights and wait on submitted gradient reductions.
 
         Call after all backward work, including delayed weight-gradient computation,
         and before reading or modifying gradients. This enqueues a stream dependency;
@@ -322,9 +299,34 @@ class FsdpContext:
         # TODO(wujingyue): Support SKIP_OUTER even on the last microbatch by launching pending
         # outer reductions here before waiting, instead of requiring backward to launch them.
 
+        # A backward prefetch may gather a frozen module that never runs backward.
+        # Restore bindings and clear its gather state so the next iteration
+        # materializes fresh weights. All backward work, including delayed wgrad,
+        # must be complete here.
+        if self.rs_inputs:
+            raise RuntimeError("An FSDP gradient window remained open at gradient synchronization.")
+        for module in self._module_names:
+            module.reshard()
         self.current_stream().wait_stream(self.inner_reduction_stream)
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
+        if self.grad_staging_on_compute_stream or self.rs_window_size > 1:
+            self.release_grad_buffers()
+
+    def retain_grad_buffers(
+        self, buffers: list[torch.Tensor], allocation_stream: torch.cuda.Stream
+    ) -> None:
+        """Retain a batch of inputs allocated on one stream after enqueuing their reductions."""
+        done = self.inner_reduction_stream.record_event()
+        self._pending_grad_buffers.append(
+            _GradReductionInputs(tuple(buffers), done, allocation_stream)
+        )
+
+    def release_grad_buffers(self, *, keep: int = 0) -> None:
+        """Enqueue a completion wait on each allocation stream before releasing old batches."""
+        while len(self._pending_grad_buffers) > keep:
+            batch = self._pending_grad_buffers.popleft()
+            batch.allocation_stream.wait_event(batch.done)
 
     def pre_backward(self) -> None:
         """Fork the reduce-scatter stream into any active CUDA-graph capture.
@@ -335,77 +337,38 @@ class FsdpContext:
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
 
-    def _finish_execution_order(self) -> None:
-        """Close one recording or require the complete recorded replay."""
-        if self._recording_execution_order:
-            self._recording_execution_order = False
-            self._execution_order_view = self.execution_order.view()
-            self._prefetch_order_view = self.execution_order.view(action=ExecutionAction.UNSHARD)
-        elif self.prefetch_order is PrefetchOrder.RECORDED:
-            view = self.execution_order_view
-            if view is None or view.position != len(view):
-                raise RuntimeError("FSDP execution ended before the recorded order was complete.")
-            view.reset()
-            self.prefetch_order_view.reset()
+    def begin_autograd_backward(self) -> None:
+        """Retire old gradient inputs and register completion at the first root."""
+        if self._autograd_backward_started:
+            return
+
+        # Wait for gradient reductions after all roots finish the shared backward.
+        # TODO(wujingyue): Switch to torch.autograd.graph.queue_callback() when Megatron-LM
+        # requires a PyTorch version that includes it:
+        # https://github.com/pytorch/pytorch/pull/193958
+        torch.autograd.Variable._execution_engine.queue_callback(self.post_backward)
+        self._autograd_backward_started = True
+        if self.grad_staging_on_compute_stream or self.rs_window_size > 1:
+            self.release_grad_buffers()
 
     def post_backward(self) -> None:
-        """Complete the execution order after all backwards in this schedule."""
-        if not self.training:
-            return
-        if self.rs_inputs:
-            raise RuntimeError("FSDP execution ended with unreduced RS window inputs.")
-        self._finish_execution_order()
-        # Speculative prefetch may gather an owner that never runs backward.
-        # Final cleanup is physical work outside the logical U/R trace.
-        for module in self._module_names:
-            module.reshard(force=True)
+        """Finish backward cleanup and synchronize gradients when finalization is enabled."""
+        self._run_delayed_post_backward_callbacks()
+        self._recording_execution_order = False
+        # Standalone training can call optimizer.step() immediately after backward.
+        # Wait for reductions on the last microbatch; earlier microbatches keep
+        # overlapping reduction with compute. MCore calls finish_grad_sync() itself
+        # after its schedule completes, including delayed weight gradients.
+        if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
+            self.finish_grad_sync()
+        self._autograd_backward_started = False
 
-    def compile_rs_window(self, agreement_group: torch.distributed.ProcessGroup) -> None:
-        """Plan once after the complete eager iteration and before graph capture."""
-        view = self.execution_order_view
-        if view is None or view.position or self.rs_plan is not None:
-            raise RuntimeError("Compile the RS window once, at the completed recording boundary.")
-        self.rs_plan = build_rs_plan(
-            self.execution_order,
-            agreement_group,
-            device=self.inner_reduction_stream.device,
-            budget_bytes=self.rs_window_budget_bytes,
-        )
-
-    def post_microbatch(self) -> None:
-        """Release deferred module weights after each microbatch backward."""
+    def _run_delayed_post_backward_callbacks(self) -> None:
+        """Run deferred module completion callbacks once."""
         # Finish children before parents to close nested backward NVTX ranges.
         while self._delayed_post_backward_callbacks:
             module, callback = self._delayed_post_backward_callbacks.pop()
             callback(module)
-
-    def _post_autograd(self) -> None:
-        """Run deferred cleanup and the configured automatic completion and gradient wait."""
-        self.post_microbatch()
-        self._post_autograd_hook_registered = False
-        if self.autograd_completes_execution:
-            self.post_backward()
-        if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
-            self.finish_grad_sync()
-
-    def register_post_backward_hook(self) -> None:
-        """Register one final callback for deferred cleanup and optional gradient sync.
-
-        Multiple FSDP roots can share this context. Waiting for the
-        reduce-scatter stream in each root's ``post_backward()`` would prevent
-        one root's backward compute from overlapping another root's gradient
-        reductions. Wait once at context-level autograd completion instead.
-        """
-
-        if self._post_autograd_hook_registered:
-            # Another root sharing this context already queued the completion wait.
-            return
-        self._post_autograd_hook_registered = True
-
-        # TODO(wujingyue): Switch to torch.autograd.graph.queue_callback() when Megatron-LM
-        # requires a PyTorch version that includes it:
-        # https://github.com/pytorch/pytorch/pull/193958
-        torch.autograd.Variable._execution_engine.queue_callback(self._post_autograd)
 
 
 def _collect_backward_order(

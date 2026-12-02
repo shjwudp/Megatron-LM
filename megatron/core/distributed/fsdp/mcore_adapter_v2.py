@@ -17,6 +17,7 @@
 import contextlib
 import logging
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import List, NamedTuple, Optional, Tuple, Type
 
 import torch
@@ -44,7 +45,6 @@ try:
         FsdpContext,
         GradientFinalizationMode,
         Placements,
-        PrefetchOrder,
         RuntimePolicy,
         SchedulePolicy,
         ShardLayout,
@@ -59,9 +59,6 @@ try:
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
         sync_model_weights_from_main_weights,
-    )
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.weight_retention import (
-        build_retain_mask,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
 
@@ -189,6 +186,21 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         FullyShardedDataParallelV2._validate_config(
             config, ddp_config, module, pg_collection, disable_bucketing
         )
+        active_context = current_fully_shard_context()
+        if config.overlap_moe_expert_parallel_comm and (
+            ddp_config.fsdp_grad_staging_on_compute
+            or ddp_config.fsdp_rs_window_size > 1
+            or (
+                active_context is not None
+                and (
+                    active_context.grad_staging_on_compute_stream
+                    or active_context.rs_window_size > 1
+                )
+            )
+        ):
+            raise ValueError(
+                "Compute-stream gradient staging and RS windows require MoE EP overlap to be disabled."
+            )
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
@@ -267,19 +279,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # without symmetric memory: it uses ncclCommRegister rather than the more performant
         # ncclCommWindowRegister:
         # https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/bufferreg.html#window-registration
-        prefetch_size = (
-            None
-            if ddp_config.megatron_fsdp_weight_retention
-            else ddp_config.suggested_communication_unit_size
-        )
         schedule_policy = SchedulePolicy(
-            forward_prefetch_size=prefetch_size,
-            backward_prefetch_size=prefetch_size,
+            forward_prefetch_size=ddp_config.suggested_communication_unit_size,
+            backward_prefetch_size=ddp_config.suggested_communication_unit_size,
             register_hooks=not config.overlap_moe_expert_parallel_comm,
         )
         common_fully_shard_kwargs = dict(
             mixed_precision_policy=self.mp_policy,
-            schedule_policy=schedule_policy,
             shard_layout=(
                 ShardLayout.PADDED
                 if ddp_config.megatron_fsdp_padded_shards
@@ -289,48 +295,20 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
-        active_context = current_fully_shard_context()
-        prefetch_order = self.prefetch_order_for(config, ddp_config)
-        rs_window_budget_bytes = ddp_config.megatron_fsdp_rs_window_budget_mib * 1024**2
         if active_context is None:
             construction_context = fully_shard_context(
                 FsdpContext(
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-                    rs_window_budget_bytes=rs_window_budget_bytes,
                     runtime_policy=RuntimePolicy(
-                        prefetch_order=prefetch_order,
-                        autograd_completes_execution=not (
-                            ddp_config.megatron_fsdp_weight_retention
-                            or ddp_config.megatron_fsdp_rs_window_budget_mib > 0
-                            or config.pipeline_model_parallel_size > 1
-                            or config.virtual_pipeline_model_parallel_size is not None
-                        ),
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
+                        grad_staging_on_compute_stream=ddp_config.fsdp_grad_staging_on_compute,
+                        rs_window_size=ddp_config.fsdp_rs_window_size,
                     ),
                 )
             )
         else:
-            if active_context.rs_window_budget_bytes != rs_window_budget_bytes:
-                raise ValueError("MFSDP v2 RS window budget differs from the active context.")
-            if rs_window_budget_bytes and active_context.use_symmetric_memory:
-                raise ValueError("MFSDP v2 RS windows do not support NCCL user buffers.")
-            if ddp_config.megatron_fsdp_weight_retention and active_context.use_symmetric_memory:
-                raise ValueError("MFSDP v2 weight retention does not support NCCL user buffers.")
-            if (
-                prefetch_order is PrefetchOrder.RECORDED
-                and active_context.prefetch_order is not PrefetchOrder.RECORDED
-            ):
-                raise ValueError(
-                    "Recorded MFSDP v2 schedules require "
-                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
-                )
-            if (
-                prefetch_order is PrefetchOrder.RECORDED
-                and active_context.autograd_completes_execution
-            ):
-                raise ValueError("Recorded schedules require autograd_completes_execution=False.")
             construction_context = nullcontext(active_context)
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
@@ -343,6 +321,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     mesh=expert_dp_mesh if is_expert else dp_mesh,
                     placements=expert_placements if is_expert else dense_placements,
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
+                    schedule_policy=replace(
+                        schedule_policy,
+                        unshard_all_planes_in_backward=collector.is_partially_recomputed(submodule),
+                    ),
                     **common_fully_shard_kwargs,
                 )
 
@@ -350,28 +332,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
         if config.overlap_moe_expert_parallel_comm:
             register_combined_1f1b_hooks(self.module)
-
-    @staticmethod
-    def prefetch_order_for(
-        config: TransformerConfig, ddp_config: DistributedDataParallelConfig
-    ) -> "PrefetchOrder":
-        """Record pipeline schedules and iterations using weight retention or RS windows."""
-        if not config.overlap_moe_expert_parallel_comm and (
-            ddp_config.megatron_fsdp_weight_retention
-            or ddp_config.megatron_fsdp_rs_window_budget_mib > 0
-            or config.pipeline_model_parallel_size > 1
-            or config.virtual_pipeline_model_parallel_size is not None
-        ):
-            return PrefetchOrder.RECORDED
-        return PrefetchOrder.REGISTRATION
-
-    @staticmethod
-    def compile_weight_retention(model, agreement_group) -> None:
-        """Plan once from the complete eager trace, before any CUDA graph capture."""
-        context = model[0].module.context
-        context.retain_mask = build_retain_mask(
-            context.execution_order, agreement_group, device=context.allgather_stream.device
-        )
 
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
@@ -403,18 +363,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             ValueError: If a required process group is missing or the model,
                 topology, or data-parallel configuration uses an unsupported feature.
         """
-        if ddp_config.megatron_fsdp_weight_retention:
-            if config.overlap_moe_expert_parallel_comm:
-                raise ValueError("MFSDP v2 weight retention requires ordinary module hooks.")
-            if ddp_config.nccl_ub:
-                raise ValueError("MFSDP v2 weight retention does not support nccl_ub.")
-        if ddp_config.megatron_fsdp_rs_window_budget_mib > 0:
-            if config.overlap_moe_expert_parallel_comm:
-                raise ValueError("MFSDP v2 RS windows require ordinary module hooks.")
-            if ddp_config.nccl_ub:
-                raise ValueError("MFSDP v2 RS windows do not support nccl_ub.")
-            if config.cuda_graph_impl == "full_iteration" and config.cuda_graph_warmup_steps < 1:
-                raise ValueError("MFSDP v2 RS windows require an eager iteration before capture.")
         if config.moe_virtual_expert_load_balance:
             raise ValueError(
                 "MoonEP is not yet integrated with Megatron-FSDP v2. Supporting it requires "
@@ -499,18 +447,19 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             )
         if (
             ddp_config.expert_outer_dp_sharding_strategy != "no_shard"
-            and ddp_config.num_distributed_optimizer_instances <= 1
+            and ddp_config.expert_num_distributed_optimizer_instances <= 1
         ):
             raise ValueError(
                 "MFSDP v2 expert_outer_dp_sharding_strategy="
                 f"{ddp_config.expert_outer_dp_sharding_strategy!r} requires "
-                "num_distributed_optimizer_instances > 1."
+                "expert_num_distributed_optimizer_instances > 1."
             )
         if config.gradient_accumulation_fusion:
             raise ValueError("MFSDP v2 does not currently support gradient accumulation fusion.")
         if config.calculate_per_token_loss and (
             config.pipeline_model_parallel_size != 1
             or ddp_config.num_distributed_optimizer_instances != 1
+            or ddp_config.expert_num_distributed_optimizer_instances != 1
         ):
             raise ValueError(
                 "MFSDP v2 per-token loss has not been tested with PP>1 "
@@ -696,11 +645,11 @@ def _build_expert_mesh_and_placements(
 
     inner_strategy = get_sharding_strategy(ddp_config, is_expert_param=True)
 
-    if ddp_config.num_distributed_optimizer_instances > 1:
-        # Match v1 topology: dense and expert parameters share the outer DP axis,
-        # while experts use the existing expert-DP inner group. Only placements differ.
+    if ddp_config.expert_num_distributed_optimizer_instances > 1:
+        # Experts use the expert-DP inner and inter-instance groups. With equal instance counts
+        # this matches v1, where dense and experts share the outer axis.
         dp_mesh = _build_hybrid_dp_mesh(
-            pg_collection.inter_dist_opt, pg_collection.intra_expt_dp, device_type
+            pg_collection.inter_expt_dist_opt, pg_collection.intra_expt_dp, device_type
         )
         inner = _DATA_PARALLEL_PLACEMENTS[inner_strategy]
         outer = _DATA_PARALLEL_PLACEMENTS[ddp_config.expert_outer_dp_sharding_strategy]

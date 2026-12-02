@@ -27,7 +27,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_context,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
-    ExecutionAction,
     ExecutionEvent,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.phase import Phase
@@ -120,11 +119,9 @@ def test_recorded_execution_order(distributed_setup):
 
     inputs = torch.ones(2, 4, device=device)
     assert context.is_recording_execution_order
-    # Recording ends after this microbatch even while outer reduction is skipped.
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
-        model(inputs).sum().backward()
+    model(inputs).sum().backward()
     assert not context.is_recording_execution_order
-    assert list(context.execution_order.view(action=ExecutionAction.UNSHARD)) == [
+    assert list(context.execution_order) == [
         ExecutionEvent(module, Phase.FORWARD) for module in [model, model.first, model.second]
     ] + [ExecutionEvent(module, Phase.BACKWARD) for module in [model, model.second, model.first]]
 
@@ -138,40 +135,6 @@ def test_recorded_execution_order(distributed_setup):
         layer.register_full_backward_pre_hook(check_prefetched, prepend=True)
     model.zero_grad(set_to_none=True)
     model(inputs).sum().backward()
-
-
-def test_recorded_evaluation_order(distributed_setup):
-    """Evaluation preserves pending recording and the completed training trace."""
-    device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    model = (
-        nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False)).to(device).eval()
-    )
-    with fully_shard_context(
-        FsdpContext(
-            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        )
-    ) as context:
-        for layer in model.children():
-            fully_shard(layer, mesh, _default_placements())
-        fully_shard(model, mesh, _default_placements())
-
-    inputs = torch.ones(2, 4, device=device)
-    with torch.no_grad():
-        expected = model(inputs)
-        assert list(context.execution_order) == []
-        context.post_backward()
-        assert context._recording_execution_order
-    model.train()
-    model(inputs).sum().backward()
-    recorded = tuple(context.execution_order)
-    view = context.execution_order_view
-    model.eval()
-    with torch.no_grad():
-        for _ in range(2):
-            torch.testing.assert_close(model(inputs), expected)
-            assert context.execution_order_view is view and view.position == 0
-            assert tuple(context.execution_order) == recorded
 
 
 def test_registration_order_rejects_reordered_execution(distributed_setup):
@@ -299,28 +262,37 @@ def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
     ] + [ExecutionEvent(module, Phase.BACKWARD) for module in [model.layers[1], model.layers[0]]]
 
 
+@pytest.mark.parametrize("staging", [False, True])
 @pytest.mark.parametrize(
     "gradient_finalization_mode",
     [GradientFinalizationMode.REDUCE_OUTER_AND_WAIT, GradientFinalizationMode.REDUCE_OUTER],
 )
 def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
-    distributed_setup, monkeypatch, gradient_finalization_mode
+    distributed_setup, monkeypatch, gradient_finalization_mode, staging
 ):
-    """Sibling roots should share one final wait across accumulated microbatches."""
+    """Sibling roots share backward-entry cleanup and the final gradient wait."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = MultiChildModel(dim=4, num_children=2).to(device)
 
-    with fully_shard_context(FsdpContext(device=device)) as context:
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(grad_staging_on_compute_stream=staging)
+        )
+    ) as context:
         fully_shard(model.layers[0], mesh=mesh, placements=_default_placements())
         fully_shard(model.layers[1], mesh=mesh, placements=_default_placements())
 
     finish_grad_sync = Mock(wraps=context.finish_grad_sync)
     monkeypatch.setattr(context, "finish_grad_sync", finish_grad_sync)
+    release_grad_buffers = Mock(wraps=context.release_grad_buffers)
+    monkeypatch.setattr(context, "release_grad_buffers", release_grad_buffers)
 
     with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
         model(torch.ones(2, 4, device=device)).sum().backward()
     finish_grad_sync.assert_not_called()
+    assert sum(not call.kwargs for call in release_grad_buffers.call_args_list) == int(staging)
+    release_grad_buffers.reset_mock()
 
     with context.finalize_gradients(mode=gradient_finalization_mode):
         model(torch.ones(2, 4, device=device)).sum().backward()
@@ -329,6 +301,8 @@ def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
         finish_grad_sync.assert_not_called()
         context.finish_grad_sync()
     finish_grad_sync.assert_called_once_with()
+    # Backward entry and finish_grad_sync drain the staged inputs once each.
+    assert sum(not call.kwargs for call in release_grad_buffers.call_args_list) == 2 * int(staging)
 
 
 def test_nested_prefetch_orders_use_dfs(distributed_setup):
