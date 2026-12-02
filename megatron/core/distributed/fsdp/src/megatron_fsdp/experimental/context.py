@@ -15,10 +15,10 @@
 """Shared runtime state for Megatron-FSDP modules."""
 
 import enum
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from weakref import WeakKeyDictionary
 
 import torch
@@ -32,14 +32,6 @@ from .runtime_policy import PrefetchOrder, RuntimePolicy
 if TYPE_CHECKING:
     from .dbuffer import DBuffer
     from .parameter_group import FsdpParameterGroup
-
-
-@dataclass
-class _RsInput:
-    buffer: "DBuffer"
-    ready: torch.cuda.Event
-    write_stream: torch.cuda.Stream
-    bound_grad_dtypes: dict[int, torch.dtype | None] = field(default_factory=dict)
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -64,6 +56,19 @@ class GradientFinalizationMode(enum.Enum):
 
     REDUCE_OUTER_AND_WAIT = enum.auto()
     """Launch outer reduction and wait for all gradient reductions at autograd completion."""
+
+
+class _OpenGradWindow(NamedTuple):
+    buffer: "DBuffer"
+    ready: torch.cuda.Event
+    allocation_stream: torch.cuda.Stream
+
+
+class _GradReductionInputs(NamedTuple):
+    """Inputs and their last-consumer event, paired with their allocation streams."""
+
+    inputs: tuple[tuple[torch.Tensor, torch.cuda.Stream], ...]
+    done: torch.cuda.Event
 
 
 class FsdpContext:
@@ -134,16 +139,18 @@ class FsdpContext:
         self._gradient_finalization_mode = gradient_finalization_mode
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
+        self.grad_staging_on_compute_stream = runtime_policy.grad_staging_on_compute_stream
         self.prefetch_order = runtime_policy.prefetch_order
         self.execution_order = ExecutionOrder()
         self.retain_mask: Mapping[int, bool] = {}
         self.rs_window_budget_bytes = rs_window_budget_bytes
         self.rs_plan: Mapping[tuple[int, int], int] | None = None
-        self.rs_inputs: dict[FsdpParameterGroup, _RsInput] = {}
+        self.rs_inputs: dict[FsdpParameterGroup, _OpenGradWindow] = {}
         self._execution_order_view: ExecutionOrderView | None = None
         self._prefetch_order_view: ExecutionOrderView | None = None
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
         self._post_autograd_hook_registered = False
+        self._pending_grad_buffers: deque[_GradReductionInputs] = deque()
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
         ] = []
@@ -334,6 +341,20 @@ class FsdpContext:
         self.current_stream().wait_stream(self.inner_reduction_stream)
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
+        if self.grad_staging_on_compute_stream:
+            self.release_grad_buffers()
+
+    def retain_grad_buffers(self, inputs: list[tuple[torch.Tensor, torch.cuda.Stream]]) -> None:
+        """Retain a batch of inputs after enqueuing their reductions."""
+        done = self.inner_reduction_stream.record_event()
+        self._pending_grad_buffers.append(_GradReductionInputs(tuple(inputs), done))
+
+    def release_grad_buffers(self, *, keep: int = 0) -> None:
+        """Enqueue a completion wait on each allocation stream before releasing old batches."""
+        while len(self._pending_grad_buffers) > keep:
+            batch = self._pending_grad_buffers.popleft()
+            for stream in dict.fromkeys(stream for _, stream in batch.inputs):
+                stream.wait_event(batch.done)
 
     def pre_backward(self) -> None:
         """Fork the reduce-scatter stream into any active CUDA-graph capture.
@@ -380,12 +401,6 @@ class FsdpContext:
             device=self.inner_reduction_stream.device,
             budget_bytes=self.rs_window_budget_bytes,
         )
-        groups = {
-            self.execution_order.seek(event_id).module.parameter_groups[index]
-            for event_id, index in self.rs_plan
-        }
-        for group in groups:
-            group.register_rs_grad_view_hooks(self)
 
     def post_microbatch(self) -> None:
         """Release deferred module weights after each microbatch backward."""
@@ -403,8 +418,8 @@ class FsdpContext:
         if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
             self.finish_grad_sync()
 
-    def register_post_backward_hook(self) -> None:
-        """Register one final callback for deferred cleanup and optional gradient sync.
+    def begin_autograd_backward(self) -> None:
+        """Retire staged inputs and queue cleanup at the first root of a backward.
 
         Multiple FSDP roots can share this context. Waiting for the
         reduce-scatter stream in each root's ``post_backward()`` would prevent
@@ -421,6 +436,8 @@ class FsdpContext:
         # requires a PyTorch version that includes it:
         # https://github.com/pytorch/pytorch/pull/193958
         torch.autograd.Variable._execution_engine.queue_callback(self._post_autograd)
+        if self.grad_staging_on_compute_stream:
+            self.release_grad_buffers()
 
 
 def _collect_backward_order(

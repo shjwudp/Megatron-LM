@@ -19,7 +19,10 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_ord
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.gradient_window import (
     build_rs_plan,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import (
+    FsdpModule,
+    _GradStaging,
+)
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
 )
@@ -89,24 +92,24 @@ def test_plan_cuts_at_outer_and_four_and_leaves_unprofitable_groups_on_baseline(
         plan[(ids[0], 0)] = ids[0]
 
 
-def test_autograd_accumulates_into_existing_rs_view_on_its_write_stream():
+@pytest.mark.parametrize("stage_on_compute", [False, True])
+def test_real_packing_accumulates_changed_bf16_gradients_once_before_rs(stage_on_compute):
     class Buffer:
         def __init__(self, dtype):
             self.dtype = dtype
-            self.tensor = torch.empty(4, dtype=dtype)
+            self.device = torch.device("cpu")
+            self.local_buffer = torch.empty(4, dtype=dtype)
 
         def get_tensor_view(self, index):
             assert index == 0
-            return self.tensor
+            return self.local_buffer
 
         def cast(self, dtype):
             result = Buffer(dtype)
-            result.tensor = self.tensor.to(dtype)
+            result.local_buffer = self.local_buffer.to(dtype)
             return result
 
-    dtype = torch.bfloat16 if hasattr(torch.Tensor, "grad_dtype") else torch.float32
-    parameter = nn.Parameter(torch.ones(4, dtype=dtype))
-    grad_dtype = getattr(parameter, "grad_dtype", dtype)
+    parameter = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
     group = Mock(grad_comm_dtype=torch.bfloat16)
     group.main_grad.dtype = torch.float32
     group.fsdp_parameters = (SimpleNamespace(unsharded=parameter, fqns=("weight",)),)
@@ -114,32 +117,38 @@ def test_autograd_accumulates_into_existing_rs_view_on_its_write_stream():
     group.copy_gradients_to_partial_buffer = MethodType(
         FsdpParameterGroup.copy_gradients_to_partial_buffer, group
     )
-    group._bind_rs_grad_view = MethodType(FsdpParameterGroup._bind_rs_grad_view, group)
     reduced = []
-    group.reduce_inner_gradients.side_effect = lambda buffer: reduced.append(buffer.tensor.clone())
-    compute, alternate, inner = Mock(), Mock(), Mock()
-    context = Mock(rs_inputs={}, inner_reduction_stream=inner)
+    group.reduce_inner_gradients.side_effect = lambda buffer: reduced.append(
+        buffer.local_buffer.clone()
+    )
+    first_stream, next_stream, inner = Mock(), Mock(), Mock()
+    current_stream = first_stream
+    context = SimpleNamespace(
+        rs_inputs={},
+        current_stream=lambda: current_stream,
+        inner_reduction_stream=inner,
+        release_grad_buffers=Mock(),
+    )
     owner = SimpleNamespace(context=context)
-    FsdpParameterGroup.register_rs_grad_view_hooks(group, context)
     with (
         patch.object(torch.cuda, "stream", side_effect=lambda _: nullcontext()),
-        patch.object(torch.cuda, "current_stream", return_value=compute),
+        patch.object(torch.cuda, "current_stream", side_effect=lambda *_: current_stream),
         patch.object(torch.Tensor, "record_stream"),
     ):
-        for index, value in enumerate((1, 3, 5, 7)):
-            context.current_stream.return_value = compute if index < 2 else alternate
+        for index, value in enumerate((1, 3, 5)):
             (parameter * value).sum().backward()
-            if index in (1, 3):
-                assert parameter.grad.is_set_to(context.rs_inputs[group].buffer.get_tensor_view(0))
-            else:
-                assert parameter.grad.dtype == dtype
-                if index:
-                    assert not context.rs_inputs[group].bound_grad_dtypes
-            FsdpModule._accumulate_rs_window(owner, group, flush=index == 3)
+            current_stream = first_stream if index == 0 else next_stream
+            staging = _GradStaging(context) if stage_on_compute else None
+            FsdpModule._accumulate_rs_window(owner, group, flush=index == 2, staging=staging)
+            if index == 0:
+                buffer = context.rs_inputs[group].buffer.local_buffer
+            if staging is not None and index == 2:
+                [(retained_buffer, allocation_stream)] = staging.inputs
+                assert retained_buffer is buffer
+                assert allocation_stream is first_stream
             assert parameter.grad is None
-            assert getattr(parameter, "grad_dtype", dtype) == grad_dtype
-            assert len(reduced) == (1 if index == 3 else 0)
+            assert len(reduced) == (1 if index == 2 else 0)
     assert len(reduced) == 1
     assert reduced[0].dtype == torch.bfloat16
-    assert torch.equal(reduced[0], torch.full((4,), 16, dtype=torch.bfloat16))
+    assert torch.equal(reduced[0], torch.full((4,), 9, dtype=torch.bfloat16))
     assert not context.rs_inputs

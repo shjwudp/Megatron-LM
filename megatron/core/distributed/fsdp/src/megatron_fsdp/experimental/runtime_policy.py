@@ -58,3 +58,6 @@ class RuntimePolicy:
     Pipeline schedulers disable this and call context.post_backward()
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
+
+    grad_staging_on_compute_stream: bool = False
+    """Allocate packed reduction inputs on compute and release them with CUDA events."""

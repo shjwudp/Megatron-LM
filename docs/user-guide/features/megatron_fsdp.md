@@ -259,6 +259,11 @@ full-iteration graphs require at least one warmup iteration. This option is
 independent of weight retention and requires a fixed schedule with ordinary
 module hooks. MoE EP overlap and NCCL user buffers are unsupported.
 
+With `--fsdp-grad-staging-on-compute`, the window accumulates into a buffer
+allocated on compute. After the last contribution submits reduce-scatter, the
+same buffer enters the staged-input queue. The allocation stream waits on the
+reduction's completion event before the buffer can be reused.
+
 ### 🔁 Checkpoint Conversion
 
 Megatron-FSDP checkpointing supports [PyTorch Distributed Checkpoint (DCP)](https://docs.pytorch.org/docs/stable/distributed.checkpoint.html). In Megatron-LM, this is the `--ckpt-format fsdp_dtensor` checkpointing format.

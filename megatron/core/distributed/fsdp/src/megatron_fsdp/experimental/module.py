@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import cast
 from weakref import ref
 
@@ -29,7 +30,7 @@ from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
-from .context import FsdpContext, GradientFinalizationMode, _RsInput
+from .context import FsdpContext, GradientFinalizationMode, _OpenGradWindow
 from .countdown import Countdown
 from .execution_order import ExecutionAction, ExecutionEvent, ExecutionOrderView
 from .module_utils import get_parameter_owner, is_in_backward
@@ -43,6 +44,20 @@ from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
+
+
+@dataclass
+class _GradStaging:
+    """Collect the inputs retired together after one module's reductions."""
+
+    context: FsdpContext
+    inputs: list[tuple[torch.Tensor, torch.cuda.Stream]] = field(default_factory=list)
+    prepared: bool = False
+
+    def prepare(self) -> None:
+        if not self.prepared:
+            self.context.release_grad_buffers(keep=1)
+            self.prepared = True
 
 
 class FsdpModule:
@@ -440,7 +455,7 @@ class FsdpModule:
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
         context = self.context
         if self.is_root():
-            context.register_post_backward_hook()
+            context.begin_autograd_backward()
             context.pre_backward()
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
@@ -479,17 +494,18 @@ class FsdpModule:
             if event is not None and context.rs_plan is None:
                 raise RuntimeError("An FSDP replay started before the RS window was compiled.")
 
+            staging = _GradStaging(context) if context.grad_staging_on_compute_stream else None
             for index, group in enumerate(self._parameter_groups):
                 if not group.requires_grad:
                     continue
 
                 end = context.rs_plan.get((event.event_id, index)) if event is not None else None
                 if end is not None:
-                    self._accumulate_rs_window(group, flush=end == event.event_id)
+                    self._accumulate_rs_window(group, flush=end == event.event_id, staging=staging)
                     if end != event.event_id:
                         continue
                 elif group.requires_inner_reduction:
-                    self._reduce_inner_gradients(group)
+                    self._reduce_inner_gradients(group, staging)
                 else:
                     self._accumulate_local_gradients(group)
 
@@ -504,8 +520,12 @@ class FsdpModule:
                     context.outer_reduction_stream.wait_stream(inner_reduction_stream)
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
+            if staging is not None and staging.inputs:
+                context.retain_grad_buffers(staging.inputs)
 
-    def _accumulate_rs_window(self, group: FsdpParameterGroup, *, flush: bool) -> None:
+    def _accumulate_rs_window(
+        self, group: FsdpParameterGroup, *, flush: bool, staging: _GradStaging | None = None
+    ) -> None:
         context = self.context
         current_stream = context.current_stream()
         inner_stream = context.inner_reduction_stream
@@ -513,29 +533,31 @@ class FsdpModule:
         if saved is None:
             if flush:
                 raise RuntimeError("An RS window reached its flush without a pending input.")
-            with torch.cuda.stream(inner_stream):
-                partial_grad = group.allocate_partial_grad_buffer(dtype=group.main_grad.dtype)
-            current_stream.wait_stream(inner_stream)
-        else:
-            partial_grad = saved.buffer
-            if saved.bound_grad_dtypes:
-                if current_stream != saved.write_stream:
-                    current_stream.wait_stream(saved.write_stream)
+            if staging is None:
+                allocation_stream = inner_stream
+                with torch.cuda.stream(inner_stream):
+                    partial_grad = group.allocate_partial_grad_buffer(dtype=group.main_grad.dtype)
+                current_stream.wait_stream(inner_stream)
             else:
-                current_stream.wait_event(saved.ready)
-        group.copy_gradients_to_partial_buffer(
-            partial_grad,
-            accumulate=saved is not None,
-            bound_grad_dtypes=None if saved is None else saved.bound_grad_dtypes,
-        )
+                staging.prepare()
+                allocation_stream = current_stream
+                partial_grad = group.allocate_partial_grad_buffer(dtype=group.main_grad.dtype)
+        else:
+            partial_grad, ready, allocation_stream = saved
+            current_stream.wait_event(ready)
+        group.copy_gradients_to_partial_buffer(partial_grad, accumulate=saved is not None)
         if flush:
+            if staging is not None:
+                staging.prepare()
             inner_stream.wait_stream(current_stream)
             with torch.cuda.stream(inner_stream):
                 group.reduce_inner_gradients(partial_grad.cast(group.grad_comm_dtype))
+            if staging is not None:
+                staging.inputs.append((partial_grad.local_buffer, allocation_stream))
             del context.rs_inputs[group]
         else:
-            context.rs_inputs[group] = _RsInput(
-                partial_grad, current_stream.record_event(), current_stream
+            context.rs_inputs[group] = _OpenGradWindow(
+                partial_grad, current_stream.record_event(), allocation_stream
             )
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
@@ -549,17 +571,21 @@ class FsdpModule:
         # finish_grad_sync(), without making compute wait for earlier collectives.
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
-    def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
-        """Pack on compute and enqueue reduction on the inner reduction stream.
-
-        Allocate the packing buffer on the inner stream. On return, that stream
-        contains the queued reduction and accumulation into main_grad.
-        """
-        current_stream = self.context.current_stream()
-        inner_reduction_stream = self.context.inner_reduction_stream
-        with torch.cuda.stream(inner_reduction_stream):
+    def _reduce_inner_gradients(
+        self, group: FsdpParameterGroup, staging: _GradStaging | None = None
+    ) -> None:
+        """Pack gradients and enqueue inner reduction."""
+        context = self.context
+        current_stream = context.current_stream()
+        inner_reduction_stream = context.inner_reduction_stream
+        if staging is None:
+            with torch.cuda.stream(inner_reduction_stream):
+                partial_grad = group.allocate_partial_grad_buffer()
+            current_stream.wait_stream(inner_reduction_stream)
+        else:
+            staging.prepare()
             partial_grad = group.allocate_partial_grad_buffer()
-        current_stream.wait_stream(inner_reduction_stream)
+            staging.inputs.append((partial_grad.local_buffer, current_stream))
         group.copy_gradients_to_partial_buffer(partial_grad)
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
