@@ -257,7 +257,7 @@ def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtyp
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "graph"])
 @pytest.mark.parametrize(
     "stage_on_compute,window_size",
-    [(False, 1), (True, 1), (True, 2)],
+    [(False, 1), (True, 1), (False, 2)],
     ids=["inner", "compute", "window"],
 )
 def test_gradient_staging_matches_reference(
@@ -298,13 +298,17 @@ def test_gradient_staging_matches_reference(
     reduce_gradients = FsdpParameterGroup.reduce_inner_gradients
     allocate_partial_grad_buffer = FsdpParameterGroup.allocate_partial_grad_buffer
     stream = torch.cuda.Stream(device)
-    allocation_stream = stream if stage_on_compute else context.inner_reduction_stream
+    stages_gradients = stage_on_compute or window_size > 1
+    allocation_stream = stream if stages_gradients else context.inner_reduction_stream
+    reductions = 0
 
     def checked_allocate(group, **kwargs):
         assert torch.cuda.current_stream(device) == allocation_stream
         return allocate_partial_grad_buffer(group, **kwargs)
 
     def delayed_reduce(group, partial_grad):
+        nonlocal reductions
+        reductions += 1
         torch.cuda._sleep(1_000_000)
         return reduce_gradients(group, partial_grad)
 
@@ -312,8 +316,12 @@ def test_gradient_staging_matches_reference(
     monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", checked_allocate)
 
     def train():
+        nonlocal reductions
         optimizer.zero_grad(set_to_none=False)
         losses = []
+        reductions = 0
+        groups = 6 if distributed_setup.world_size > 1 else 0
+        expected_reductions = (0, groups, groups) if window_size == 2 else (groups,) * 3
         for mb, x in enumerate(inputs):
             mode = (
                 GradientFinalizationMode.REDUCE_OUTER
@@ -323,6 +331,8 @@ def test_gradient_staging_matches_reference(
             with context.finalize_gradients(mode=mode):
                 loss = model(x).square().mean() / len(inputs)
                 loss.backward()
+            assert reductions == expected_reductions[mb]
+            reductions = 0
             losses.append(loss.detach())
             # Reuse small compute-stream blocks while reduction inputs are still in flight.
             for _ in range(8):

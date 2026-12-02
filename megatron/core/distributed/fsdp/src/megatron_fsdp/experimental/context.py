@@ -30,7 +30,7 @@ from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 if TYPE_CHECKING:
     from .dbuffer import DBuffer
-    from .parameter_group import FsdpParameterGroup
+    from .module import FsdpModule
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -58,17 +58,20 @@ class GradientFinalizationMode(enum.Enum):
 
 
 class _OpenGradWindow(NamedTuple):
-    buffer: "DBuffer"
+    """Packed inputs for the communication groups of one FSDP module."""
+
+    buffers: tuple["DBuffer", ...]
     count: int
     ready: torch.cuda.Event
     allocation_stream: torch.cuda.Stream
 
 
 class _GradReductionInputs(NamedTuple):
-    """Inputs and their last-consumer event, paired with their allocation streams."""
+    """Inputs and their last-consumer event, owned by the allocation stream."""
 
-    inputs: tuple[tuple[torch.Tensor, torch.cuda.Stream], ...]
+    buffers: tuple[torch.Tensor, ...]
     done: torch.cuda.Event
+    allocation_stream: torch.cuda.Stream
 
 
 class FsdpContext:
@@ -133,7 +136,7 @@ class FsdpContext:
         self.grad_staging_on_compute_stream = (
             runtime_policy.grad_staging_on_compute_stream or self.rs_window_size > 1
         )
-        self.rs_inputs: dict[FsdpParameterGroup, _OpenGradWindow] = {}
+        self.rs_inputs: dict[FsdpModule, _OpenGradWindow] = {}
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
@@ -312,17 +315,20 @@ class FsdpContext:
         if self.grad_staging_on_compute_stream:
             self.release_grad_buffers()
 
-    def retain_grad_buffers(self, inputs: list[tuple[torch.Tensor, torch.cuda.Stream]]) -> None:
-        """Retain a batch of inputs after enqueuing their reductions."""
+    def retain_grad_buffers(
+        self, buffers: list[torch.Tensor], allocation_stream: torch.cuda.Stream
+    ) -> None:
+        """Retain a batch of inputs allocated on one stream after enqueuing their reductions."""
         done = self.inner_reduction_stream.record_event()
-        self._pending_grad_buffers.append(_GradReductionInputs(tuple(inputs), done))
+        self._pending_grad_buffers.append(
+            _GradReductionInputs(tuple(buffers), done, allocation_stream)
+        )
 
     def release_grad_buffers(self, *, keep: int = 0) -> None:
         """Enqueue a completion wait on each allocation stream before releasing old batches."""
         while len(self._pending_grad_buffers) > keep:
             batch = self._pending_grad_buffers.popleft()
-            for stream in dict.fromkeys(stream for _, stream in batch.inputs):
-                stream.wait_event(batch.done)
+            batch.allocation_stream.wait_event(batch.done)
 
     def pre_backward(self) -> None:
         """Fork the reduce-scatter stream into any active CUDA-graph capture.
