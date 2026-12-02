@@ -49,6 +49,19 @@ class TinyModel(nn.Module):
         return self.fc2(torch.relu(self.fc1(x)))
 
 
+class MixedLayer(nn.Module):
+    """Two dtype groups in one owner, both computing in FP32."""
+
+    def __init__(self, device) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.eye(8, device=device) / 2)
+        self.bias = nn.Parameter(torch.zeros(8, device=device, dtype=torch.bfloat16))
+
+    def forward(self, x):
+        """Round the compute bias to BF16 while retaining an FP32 master in the reference."""
+        return nn.functional.linear(x, self.weight, self.bias.to(torch.bfloat16).float())
+
+
 def _default_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 
@@ -241,6 +254,122 @@ def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtyp
     )
 
 
+@pytest.mark.parametrize("capture", [False, True], ids=["eager", "graph"])
+@pytest.mark.parametrize("stage_on_compute", [False, True], ids=["inner", "compute"])
+def test_gradient_staging_matches_reference(
+    distributed_setup, monkeypatch, capture, stage_on_compute
+):
+    """Delayed RS and allocator reuse preserve mixed-group gradients and optimizer updates."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(*(MixedLayer(device) for _ in range(3)))
+    reference = deepcopy(model).float()
+    with fully_shard_context(
+        FsdpContext(
+            device=device,
+            runtime_policy=RuntimePolicy(grad_staging_on_compute_stream=stage_on_compute),
+            gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
+        )
+    ) as context:
+        for layer in model:
+            fully_shard(
+                layer,
+                mesh=mesh,
+                placements=_default_placements(),
+                mixed_precision_policy=MixedPrecisionPolicy(
+                    main_params_dtype=torch.float32,
+                    main_grads_dtype=torch.float32,
+                    grad_comm_dtype=torch.float32,
+                ),
+            )
+        fully_shard(model, mesh=mesh, placements=_default_placements())
+
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    fully_shard_optimizer(optimizer)
+    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+    torch.manual_seed(73 + distributed_setup.rank)
+    inputs = torch.randn(3, 4, 8, device=device)
+    reduce_gradients = FsdpParameterGroup.reduce_inner_gradients
+    allocate_partial_grad_buffer = FsdpParameterGroup.allocate_partial_grad_buffer
+    stream = torch.cuda.Stream(device)
+    allocation_stream = stream if stage_on_compute else context.inner_reduction_stream
+
+    def checked_allocate(group):
+        assert torch.cuda.current_stream(device) == allocation_stream
+        return allocate_partial_grad_buffer(group)
+
+    def delayed_reduce(group, partial_grad):
+        torch.cuda._sleep(1_000_000)
+        return reduce_gradients(group, partial_grad)
+
+    monkeypatch.setattr(FsdpParameterGroup, "reduce_inner_gradients", delayed_reduce)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", checked_allocate)
+
+    def train():
+        optimizer.zero_grad(set_to_none=False)
+        losses = []
+        for mb, x in enumerate(inputs):
+            mode = (
+                GradientFinalizationMode.REDUCE_OUTER
+                if mb == len(inputs) - 1
+                else GradientFinalizationMode.SKIP_OUTER
+            )
+            with context.finalize_gradients(mode=mode):
+                loss = model(x).square().mean() / len(inputs)
+                loss.backward()
+            losses.append(loss.detach())
+            # Reuse small compute-stream blocks while reduction inputs are still in flight.
+            for _ in range(8):
+                torch.empty(64, device=device).fill_(1.0e6)
+        context.finish_grad_sync()
+        assert not context._pending_grad_buffers
+        optimizer.step()
+        return torch.stack(losses)
+
+    def check(actual_losses):
+        reference_optimizer.zero_grad(set_to_none=False)
+        expected_losses = []
+        for x in inputs:
+            loss = reference(x).square().mean() / len(inputs)
+            loss.backward()
+            expected_losses.append(loss.detach())
+        for parameter in reference.parameters():
+            dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG, group=mesh.get_group())
+        torch.testing.assert_close(
+            actual_losses, torch.stack(expected_losses), rtol=1e-5, atol=1e-6
+        )
+        reference_optimizer.step()
+        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
+            torch.testing.assert_close(
+                actual.grad.full_tensor(), expected.grad, rtol=1e-5, atol=1e-6
+            )
+            torch.testing.assert_close(
+                actual.detach().full_tensor(), expected.detach(), rtol=1e-5, atol=1e-6
+            )
+
+    stream.wait_stream(torch.cuda.current_stream(device))
+    for _ in range(2):
+        with torch.cuda.stream(stream):
+            losses = train()
+        torch.cuda.current_stream(device).wait_stream(stream)
+        check(losses)
+        stream.wait_stream(torch.cuda.current_stream(device))
+
+    if capture:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            losses = train()
+    for _ in range(3):
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            if capture:
+                graph.replay()
+            else:
+                losses = train()
+        torch.cuda.current_stream(device).wait_stream(stream)
+        check(losses)
+
+
 @pytest.mark.parametrize("sharding", ["replicated", "hsdp", "hfsdp"])
 @pytest.mark.parametrize("set_to_none", [False, True])
 @pytest.mark.parametrize("grad_scale", [1.0, 0.5, 1 / 3])
@@ -377,90 +506,3 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
 
     actual = model.weight.grad.to_local().reshape(8, 4096)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def test_rs_input_prefetch_matches_reference(distributed_setup, monkeypatch):
-    """Prefetch nested owners in reduction order and preserve training results on replay."""
-    setup = distributed_setup
-    if setup.device.type != "cuda" or setup.world_size < 2:
-        pytest.skip("Requires at least two CUDA ranks.")
-
-    torch.manual_seed(73)
-    model = nn.Sequential(
-        *(nn.Sequential(nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False)) for _ in range(2))
-    ).to(setup.device)
-    reference = deepcopy(model)
-    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
-    context = FsdpContext(device=setup.device, runtime_policy=RuntimePolicy(rs_prefetch_window=2))
-    with fully_shard_context(context):
-        for block in model:
-            fully_shard(block[1], mesh=mesh, placements=_default_placements())
-            fully_shard(block, mesh=mesh, placements=_default_placements())
-        fully_shard(model, mesh=mesh, placements=_default_placements())
-
-    allocations = []
-    allocations_at_reduce = []
-    allocate = FsdpParameterGroup.allocate_partial_grad_buffer
-    reduce = FsdpParameterGroup.reduce_inner_gradients
-
-    def record_allocate(group):
-        assert torch.cuda.current_stream(setup.device) == context.inner_reduction_stream
-        allocations.append(group)
-        return allocate(group)
-
-    def record_reduce(group, partial_grad):
-        assert torch.cuda.current_stream(setup.device) == context.inner_reduction_stream
-        allocations_at_reduce.append(len(allocations))
-        return reduce(group, partial_grad)
-
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", record_allocate)
-    monkeypatch.setattr(FsdpParameterGroup, "reduce_inner_gradients", record_reduce)
-
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-    fully_shard_optimizer(optimizer)
-    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
-    generator = torch.Generator(device=setup.device).manual_seed(5678 + setup.rank)
-    inputs = torch.randn(4, 8, device=setup.device, generator=generator)
-    main_stream = torch.cuda.current_stream(setup.device)
-    stream = torch.cuda.Stream(device=setup.device)
-
-    def train_step():
-        allocations.clear()
-        allocations_at_reduce.clear()
-        optimizer.zero_grad(set_to_none=False)
-        loss = model(inputs).square().mean()
-        loss.backward()
-        optimizer.step()
-        return loss.detach()
-
-    def check_step(actual_loss):
-        main_stream.wait_stream(stream)
-        reference_optimizer.zero_grad(set_to_none=False)
-        loss = reference(inputs).square().mean()
-        loss.backward()
-        for parameter in reference.parameters():
-            dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG, group=mesh.get_group())
-        reference_optimizer.step()
-        torch.testing.assert_close(actual_loss, loss.detach())
-        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
-            torch.testing.assert_close(actual.grad.full_tensor(), expected.grad)
-            torch.testing.assert_close(actual.detach().full_tensor(), expected.detach())
-
-    # The first backward learns the order. Subsequent backward calls prepare two inputs.
-    for expected in ([1, 2, 3, 4], [2, 3, 4, 4]):
-        stream.wait_stream(main_stream)
-        with torch.cuda.stream(stream):
-            loss = train_step()
-        assert allocations_at_reduce == expected
-        check_step(loss)
-
-    stream.wait_stream(main_stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        loss = train_step()
-    assert allocations_at_reduce == [2, 3, 4, 4]
-    for _ in range(2):
-        stream.wait_stream(main_stream)
-        with torch.cuda.stream(stream):
-            graph.replay()
-        check_step(loss)
