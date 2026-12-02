@@ -471,7 +471,11 @@ class FsdpModule:
             window = context.rs_inputs.get(self)
             window_buffers = iter(window.buffers if window is not None else ())
             count = 1 if window is None else window.count + 1
-            allocation_stream = current_stream if window is None else window.allocation_stream
+            allocation_stream = (
+                current_stream if context.grad_staging_on_compute_stream else inner_reduction_stream
+            )
+            if window is not None:
+                allocation_stream = window.allocation_stream
             submit_window = finalizes_outer or count >= context.rs_window_size
             open_buffers: list[DBuffer] = []
             buffers = []
@@ -487,9 +491,12 @@ class FsdpModule:
                         if first_group:
                             context.release_grad_buffers(keep=1)
                         assert group.main_grad is not None
-                        partial_grad = group.allocate_partial_grad_buffer(
-                            dtype=group.main_grad.dtype
-                        )
+                        with torch.cuda.stream(allocation_stream):
+                            partial_grad = group.allocate_partial_grad_buffer(
+                                dtype=group.main_grad.dtype
+                            )
+                        if allocation_stream != current_stream:
+                            current_stream.wait_stream(allocation_stream)
                     else:
                         if first_group:
                             current_stream.wait_event(window.ready)

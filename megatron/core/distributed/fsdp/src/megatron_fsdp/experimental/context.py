@@ -133,9 +133,7 @@ class FsdpContext:
             raise ValueError("The RS window size must be positive.")
         if self.rs_window_size > 1 and self.use_symmetric_memory:
             raise ValueError("RS windows require ordinary buffers.")
-        self.grad_staging_on_compute_stream = (
-            runtime_policy.grad_staging_on_compute_stream or self.rs_window_size > 1
-        )
+        self.grad_staging_on_compute_stream = runtime_policy.grad_staging_on_compute_stream
         self.rs_inputs: dict[FsdpModule, _OpenGradWindow] = {}
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
@@ -312,7 +310,7 @@ class FsdpContext:
         self.current_stream().wait_stream(self.inner_reduction_stream)
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
-        if self.grad_staging_on_compute_stream:
+        if self.grad_staging_on_compute_stream or self.rs_window_size > 1:
             self.release_grad_buffers()
 
     def retain_grad_buffers(
@@ -350,7 +348,7 @@ class FsdpContext:
         # https://github.com/pytorch/pytorch/pull/193958
         torch.autograd.Variable._execution_engine.queue_callback(self.post_backward)
         self._autograd_backward_started = True
-        if self.grad_staging_on_compute_stream:
+        if self.grad_staging_on_compute_stream or self.rs_window_size > 1:
             self.release_grad_buffers()
 
     def post_backward(self) -> None:

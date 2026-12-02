@@ -190,10 +190,16 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if config.overlap_moe_expert_parallel_comm and (
             ddp_config.fsdp_grad_staging_on_compute
             or ddp_config.fsdp_rs_window_size > 1
-            or (active_context is not None and active_context.grad_staging_on_compute_stream)
+            or (
+                active_context is not None
+                and (
+                    active_context.grad_staging_on_compute_stream
+                    or active_context.rs_window_size > 1
+                )
+            )
         ):
             raise ValueError(
-                "Compute-stream gradient staging requires MoE EP overlap to be disabled."
+                "Compute-stream gradient staging and RS windows require MoE EP overlap to be disabled."
             )
 
         if has_config_logger_enabled(config):

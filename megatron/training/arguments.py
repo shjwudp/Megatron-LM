@@ -3031,7 +3031,7 @@ def _add_distributed_args(parser):
         type=int,
         default=1,
         help="Maximum microbatch gradients to accumulate per parameter group before inner "
-        "reduce-scatter. Values above 1 enable compute-stream gradient staging.",
+        "reduce-scatter. The default of 1 reduces each microbatch separately.",
     )
     group.add_argument(
         "--fsdp-grad-staging-on-compute",
