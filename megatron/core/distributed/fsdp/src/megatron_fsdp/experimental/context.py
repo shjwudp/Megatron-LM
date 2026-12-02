@@ -294,7 +294,12 @@ class FsdpContext:
         reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
-        if root is not None and self.rs_prefetch is not None:
+        # Sibling roots share one prefetch window and autograd completion callback.
+        if (
+            root is not None
+            and self.rs_prefetch is not None
+            and not self._post_backward_hook_registered
+        ):
             self.rs_prefetch.begin(root)
 
     def post_backward(self) -> None:

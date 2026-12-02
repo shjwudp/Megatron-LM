@@ -39,8 +39,7 @@ class ReduceScatterPrefetch:
         self._orders: WeakKeyDictionary[nn.Module, list[ReferenceType[FsdpParameterGroup]]] = (
             WeakKeyDictionary()
         )
-        self._root: nn.Module | None = None
-        self._recording: list[ReferenceType[FsdpParameterGroup]] | None = None
+        self._recording: tuple[nn.Module, list[ReferenceType[FsdpParameterGroup]]] | None = None
         self._remaining: Iterator[ReferenceType[FsdpParameterGroup]] | None = None
         self._pending: deque[
             tuple[ReferenceType[FsdpParameterGroup], DBuffer, torch.cuda.Event]
@@ -48,12 +47,9 @@ class ReduceScatterPrefetch:
 
     def begin(self, root: nn.Module) -> None:
         """Record the first backward for this root or prepare its first window."""
-        if self._root is not None:
-            return
-        self._root = root
         order = self._orders.get(root)
         if order is None:
-            self._recording = []
+            self._recording = (root, [])
         elif order:
             self._remaining = iter(order)
             self.replenish()
@@ -61,7 +57,7 @@ class ReduceScatterPrefetch:
     def take(self, group: FsdpParameterGroup) -> tuple[DBuffer, torch.cuda.Event] | None:
         """Consume the next input or fall back to demand allocation."""
         if self._recording is not None:
-            self._recording.append(ref(group))
+            self._recording[1].append(ref(group))
         if self._pending:
             expected, buffer, ready = self._pending[0]
             if expected() is group:
@@ -90,11 +86,10 @@ class ReduceScatterPrefetch:
     def finish(self) -> None:
         """Save the warmup order and discard inputs for groups that never ran."""
         if self._recording is not None:
-            assert self._root is not None
-            self._orders[self._root] = self._recording
+            root, order = self._recording
+            self._orders[root] = order
             self._recording = None
         self._discard_pending()
-        self._root = None
 
     def _discard_pending(self) -> None:
         self._remaining = None

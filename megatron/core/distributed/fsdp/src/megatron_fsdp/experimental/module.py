@@ -432,8 +432,8 @@ class FsdpModule:
         if context.is_recording_execution_order:
             context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.BACKWARD))
         if self.is_root():
-            context.register_post_backward_hook()
             context.pre_backward(cast(nn.Module, self))
+            context.register_post_backward_hook()
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
 
