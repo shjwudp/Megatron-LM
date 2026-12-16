@@ -5,6 +5,9 @@ This experimental adapter maps the per-module FSDP2 calls used by VeOmni to
 Megatron-LM `6d5437d10c0019f8084974eb495f7d56f9fe0859` and VeOmni
 `a3f4a5bbb017ea2782fa746d0d0f765de7a51603`.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the file map, per-file
+responsibilities and the wrap -> finalize -> dispatch call flow.
+
 ## Using the adapter
 
 From the Megatron-LM checkout, add the shim and the in-tree Megatron-FSDP
