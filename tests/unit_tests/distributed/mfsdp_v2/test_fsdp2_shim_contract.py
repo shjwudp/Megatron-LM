@@ -6,11 +6,16 @@ plain objects: the shim must not ask them for an EP DTensor.
 
 from __future__ import annotations
 
+import sys
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
-from mfsdp_fsdp2 import (
+# The shim lives beside the Megatron package, under experimental/.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "experimental"))
+
+from mfsdp_fsdp2 import (  # noqa: E402
     FSDPModule,
     MixedPrecisionPolicy,
     backend,

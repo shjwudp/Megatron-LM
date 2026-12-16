@@ -61,9 +61,10 @@ The 8-GPU Qwen3.6-35B-A3B short run also used trainer-side expert and backward
 hook integration. DCP checkpointing, Muon, FP8, CPU offload, and long-run
 convergence remain unverified.
 
-The contract and layout tests use the Python standard library and run without
-PyTorch or CUDA.
+The contract and layout tests live under
+`tests/unit_tests/distributed/mfsdp_v2/` (`test_fsdp2_shim_*.py`), use the
+Python standard library and run without PyTorch or CUDA.
 
 ```bash
-PYTHONPATH="$PWD/experimental" python3 -B -m unittest discover -s experimental/mfsdp_fsdp2/tests
+python3 -B -m unittest discover -s tests/unit_tests/distributed/mfsdp_v2 -p 'test_fsdp2_shim_*.py'
 ```

@@ -1,8 +1,13 @@
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
-from mfsdp_fsdp2 import ExpertWeightShim
-from mfsdp_fsdp2.expert_view import expert_compute_view
+# The shim lives beside the Megatron package, under experimental/.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "experimental"))
+
+from mfsdp_fsdp2 import ExpertWeightShim  # noqa: E402
+from mfsdp_fsdp2.expert_view import expert_compute_view  # noqa: E402
 
 
 class TensorStub:
