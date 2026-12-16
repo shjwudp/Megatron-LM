@@ -30,6 +30,11 @@ from ..mixed_precision import MixedPrecisionPolicy
 from ..utils import HAVE_TE
 from . import layout_builder
 from .dbuffer import DBuffer
+from .grouped_parameter import (
+    GroupedParameterLayout,
+    parameter_storage_shape,
+    parameter_storage_view,
+)
 from .layout import GlobalLayout
 from .module_utils import copy_parameter_attributes, get_parameter_owner
 from .phase import Phase
@@ -88,6 +93,7 @@ class FsdpParameter:
     fqns: tuple[str, ...]
     sharded: nn.Parameter
     unsharded: nn.Parameter
+    grouped_layout: GroupedParameterLayout | None = None
 
 
 class FsdpParameterGroup:
@@ -249,7 +255,7 @@ class FsdpParameterGroup:
         *placement_groups: tuple[Placement, ...],
     ) -> GlobalLayout:
         """Build the global layout shared by this group's buffers."""
-        shapes = (parameter.shape for parameter in parameters)
+        shapes = (parameter_storage_shape(parameter) for parameter in parameters)
         if not _contains_any_placement_type(*placement_groups, placement_types=TensorAtomic):
             # MXFP8 groups keep 32-row blocks on one rank; other dtypes pack rows.
             return layout_builder.build_row_atomic_layout(
@@ -317,7 +323,7 @@ class FsdpParameterGroup:
                     )
                 parameter.clear_high_precision_init_val()
             else:
-                initial_value = parameter
+                initial_value = parameter_storage_view(parameter)
             self.main_weight.copy_from(index, initial_value)
 
         if use_symmetric_memory:
@@ -396,6 +402,7 @@ class FsdpParameterGroup:
         fsdp_parameters: list[FsdpParameter] = []
         main_grad_dtype = self.main_grad.dtype if self.main_grad is not None else None
         for index, (parameter, fqns) in enumerate(parameter_to_fqns.items()):
+            grouped_layout = GroupedParameterLayout.from_parameter(parameter)
             # No GEMM runs during initialization. MXFP8 scales stay compact until
             # the first unshard installs padded scales for compute.
             unsharded_tensor = self._unsharded_model_weight.get_tensor_view(index)
@@ -409,7 +416,10 @@ class FsdpParameterGroup:
                 copy_parameter_attributes(parameter, materialized_parameter)
                 torch.utils.swap_tensors(parameter, materialized_parameter)
             else:
-                parameter.data = unsharded_tensor
+                if grouped_layout is None:
+                    parameter.data = unsharded_tensor
+                else:
+                    grouped_layout.bind(parameter, unsharded_tensor)
                 parameter.grad = None
             # Parameter-owned markers must not retain their FSDP module tree.
             setattr(parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
@@ -422,7 +432,12 @@ class FsdpParameterGroup:
                 sharded_parameter.grad_dtype = main_grad_dtype
             setattr(sharded_parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
             fsdp_parameters.append(
-                FsdpParameter(fqns=tuple(fqns), sharded=sharded_parameter, unsharded=parameter)
+                FsdpParameter(
+                    fqns=tuple(fqns),
+                    sharded=sharded_parameter,
+                    unsharded=parameter,
+                    grouped_layout=grouped_layout,
+                )
             )
         return tuple(fsdp_parameters)
 
@@ -534,7 +549,10 @@ class FsdpParameterGroup:
             # backward runs. Update that Parameter in place, preserving any planes
             # that were already gathered for the other phase.
             if isinstance(unsharded_model_weight, DBuffer):
-                fsdp_parameter.unsharded.data = tensor_view
+                if fsdp_parameter.grouped_layout is None:
+                    fsdp_parameter.unsharded.data = tensor_view
+                else:
+                    fsdp_parameter.grouped_layout.bind(fsdp_parameter.unsharded, tensor_view)
             else:
                 update_mxfp8_tensor(
                     tensor_view, fsdp_parameter.unsharded, rowwise=rowwise, columnwise=columnwise
@@ -643,7 +661,10 @@ class FsdpParameterGroup:
     def copy_gradients_to_partial_buffer(self, partial_grad: DBuffer) -> None:
         """Pack full local gradients on compute into the reduce-scatter input buffer."""
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            partial_grad.get_tensor_view(index).copy_(fsdp_parameter.unsharded.grad)
+            grad = fsdp_parameter.unsharded.grad
+            if fsdp_parameter.grouped_layout is not None:
+                grad = fsdp_parameter.grouped_layout.storage_view(grad)
+            partial_grad.get_tensor_view(index).copy_(grad)
             fsdp_parameter.unsharded.grad = None
 
     def accumulate_local_gradients(self) -> None:
@@ -662,6 +683,8 @@ class FsdpParameterGroup:
         self._clear_stale_main_grad()
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             grad = fsdp_parameter.unsharded.grad
+            if fsdp_parameter.grouped_layout is not None:
+                grad = fsdp_parameter.grouped_layout.storage_view(grad)
             destination = self.main_grad.get_tensor_view(index)
             if has_sharded_grads:
                 # Scale and accumulate in one pass, rounding once in the accumulation dtype,
