@@ -101,46 +101,30 @@ def grad_scale_for(mesh: Any, factor: float) -> tuple[float | None, str]:
     return float(numel) / float(factor), "mesh_over_factor"
 
 
-def cast_param(param: Any, dtype: Any) -> bool:
-    """Cast one floating parameter in place. Non-tensors are left alone."""
-
-    if dtype is None:
-        return False
-    floating = getattr(param, "is_floating_point", None)
-    if callable(floating) and not floating():
-        return False
-    convert = getattr(param, "to", None)
-    if not callable(convert):
-        return False
-    converted = convert(dtype)
-    if converted is not param:
-        payload = getattr(converted, "data", converted)
-        try:
-            param.data = payload
-        except Exception:
-            return False
-    return True
-
-
 def cast_tree(value: Any, dtype: Any) -> Any:
-    if isinstance(value, tuple):
-        return tuple(cast_tree(item, dtype) for item in value)
-    if isinstance(value, list):
-        return [cast_tree(item, dtype) for item in value]
+    """Cast the floating leaves of a tuple/list/dict (or of a single value)."""
+    if dtype is None:
+        return value
     if isinstance(value, dict):
         return {key: cast_tree(item, dtype) for key, item in value.items()}
-    converted = _cast_leaf(value, dtype)
-    return value if converted is None else converted
+    if isinstance(value, (tuple, list)):
+        return type(value)(cast_tree(item, dtype) for item in value)
+    if getattr(value, "is_floating_point", lambda: False)():
+        return value.to(dtype)
+    return value
 
 
-def _cast_leaf(value: Any, dtype: Any) -> Any:
-    floating = getattr(value, "is_floating_point", None)
-    if callable(floating) and not floating():
-        return value
-    convert = getattr(value, "to", None)
-    if not callable(convert):
-        return value
-    return convert(dtype)
+def cast_param(param: Any, dtype: Any) -> None:
+    """Apply FSDP2 ``param_dtype`` to one parameter, before backend dispatch.
+
+    FSDP2 treats ``param_dtype`` as the compute dtype. Megatron-FSDP v2
+    instead reads the parameter's own dtype at dispatch to build its compute
+    buffer, so the cast is applied here. The FP32 main/optimizer weight stays
+    on the backend's ``main_params_dtype``.
+    """
+    casted = cast_tree(param, dtype)
+    if casted is not param:
+        param.data = getattr(casted, "data", casted)
 
 
 def install_precision_hooks(module: Any, spec: Any) -> None:
@@ -149,14 +133,12 @@ def install_precision_hooks(module: Any, spec: Any) -> None:
     policy = spec.mp_policy
 
     def pre_forward(args: Any) -> Any:
-        if policy is None or not policy.cast_forward_inputs or policy.param_dtype is None:
+        if policy is None or not policy.cast_forward_inputs:
             return args
         return cast_tree(args, policy.param_dtype)
 
     def post_forward(_inputs: Any, output: Any) -> Any:
-        if policy is None or policy.output_dtype is None:
-            return output
-        return cast_tree(output, policy.output_dtype)
+        return cast_tree(output, None if policy is None else policy.output_dtype)
 
     spec.pre_forward = pre_forward
     spec.post_forward = post_forward
