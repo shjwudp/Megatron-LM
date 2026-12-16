@@ -29,8 +29,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
+from megatron.core.distributed.fsdp.src.megatron_fsdp import (
+    MixedPrecisionPolicy as MegatronMixedPrecisionPolicy,
+)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+    FsdpContext,
+    Placements,
+    fully_shard as megatron_fully_shard,
+    fully_shard_context,
+)
+
 from . import emulation
-from .backend import load_backend
 from .module import FSDPModule
 from .policy import MixedPrecisionPolicy
 
@@ -97,7 +106,6 @@ class FullyShardSpec:
         self.gaps: tuple[str, ...] = ()
         self.notes: tuple[str, ...] = ()
         self.megatron_kwargs: dict[str, Any] | None = None
-        self.backend = "stub"
         self.dispatched = False
         self.finalize_reached = False
         self.cuda_required = False
@@ -243,9 +251,6 @@ def _wire_runtime(module: Any, spec: FullyShardSpec, *, register_unshard: bool) 
 def _dispatch(module: Any, spec: FullyShardSpec) -> None:
     if spec.dispatched or spec.megatron_kwargs is None:
         return
-    backend = load_backend()
-    if backend is None:
-        return
     if _SESSION.closed:
         raise RuntimeError(
             "Megatron fully_shard_context is already finalized. "
@@ -253,34 +258,34 @@ def _dispatch(module: Any, spec: FullyShardSpec) -> None:
         )
     if not _SESSION.entered:
         try:
-            context = backend.fsdp_context_cls()
+            context = FsdpContext()
         except Exception:
             spec.cuda_required = True
             spec._note("fsdp_context_unavailable")
             return
-        _SESSION.context_manager = backend.fully_shard_context(context)
+        _SESSION.context_manager = fully_shard_context(context)
         _SESSION.context_manager.__enter__()
         _SESSION.entered = True
 
     kwargs = spec.megatron_kwargs
     call_kwargs = {
         "mesh": kwargs["mesh"],
-        "placements": _dispatch_placements(backend, **kwargs["placements"]),
-        "mixed_precision_policy": backend.mixed_precision_cls(**kwargs["mixed_precision_policy"]),
+        "placements": _dispatch_placements(**kwargs["placements"]),
+        "mixed_precision_policy": MegatronMixedPrecisionPolicy(
+            **kwargs["mixed_precision_policy"]
+        ),
         "grad_scale": spec.grad_scale,
     }
     stashed = _stash_ignored(module, spec.ignored_param_ids)
     try:
-        backend.fully_shard(module, **call_kwargs)
+        megatron_fully_shard(module, **call_kwargs)
     finally:
         _restore_ignored(stashed)
-    spec.backend = "megatron"
     spec.dispatched = True
     spec.mesh_plan = "replicate_then_shard" if spec.ndim > 1 else "shard"
 
 
 def _dispatch_placements(
-    backend: Any,
     *,
     dp_axes: tuple[Any, ...],
     parameter: tuple[tuple[str, int | str | None], ...],
@@ -302,7 +307,7 @@ def _dispatch_placements(
                 raise ValueError(f"Invalid Megatron placement: {(kind, value)!r}.")
         return tuple(sequence)
 
-    return backend.placements_cls(
+    return Placements(
         dp_axes=dp_axes,
         parameter=build(parameter),
         gradient=build(gradient),

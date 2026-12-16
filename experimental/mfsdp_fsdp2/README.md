@@ -12,11 +12,11 @@ flattening / `ExpertWeightShim`, gradient divide factors, prefetch scheduling.
 
 ## Using it
 
-From a Megatron-LM checkout, add the experimental directory and the in-tree
-M-FSDP backend source to the import path:
+From a Megatron-LM checkout, add the experimental directory to the import path
+(the repo root must be importable for ``megatron.core...``):
 
 ```bash
-export PYTHONPATH="$PWD/experimental:$PWD/megatron/core/distributed/fsdp/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PWD/experimental${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
 Then call it like torch FSDP2 (children first, root last):
@@ -28,7 +28,7 @@ fully_shard(block, mesh=mesh, reshard_after_forward=True)
 fully_shard(model, mesh=mesh)          # omitting reshard_after_forward triggers finalize()
 
 spec = fully_shard_spec(model)
-assert spec.dispatched and spec.backend == "megatron"
+assert spec.dispatched
 assert tuple(spec.megatron_kwargs["placements"]["parameter"]) == (Shard(0),)
 ```
 
@@ -59,9 +59,7 @@ building the optimizer.
   post-forward `unshard()` hook, after the backend's own forward hook, without
   touching backward reduce-scatter. `reshard_after_forward=True` needs no emulation.
 - **Diagnostics:** `fully_shard_spec(module)` reports `param_shards`,
-  `axis_placements`, `megatron_kwargs`, `dispatched`, `backend`, `gaps`, `notes`.
-  If the backend is missing the contract is still recorded, but
-  `dispatched=False` — callers can check instead of silently assuming success.
+  `axis_placements`, `megatron_kwargs`, `dispatched`, `gaps`, `notes`.
 
 ## Not in this package (intentionally)
 
@@ -80,11 +78,12 @@ building the optimizer.
 PYTHONPATH="$PWD/experimental" python3 -B -m unittest discover -s experimental/mfsdp_fsdp2/tests
 ```
 
-12 CPU-only contract tests (standard library; no torch/CUDA): placement tuples
-for dense and HSDP, wrap order and child-parameter skipping, omitted-flag
-finalize/reshard resolution, unshard hook ordering, `MixedPrecisionPolicy` field
-mapping/casts, dispatch via a recording backend, ignored parameters, and
-explicit rejection of `Shard(1)` / 3D mesh / offload.
+11 contract tests (no GPU; the Megatron entry points are replaced by recorders
+where dispatch is exercised): placement tuples for dense and HSDP, wrap order
+and child-parameter skipping, omitted-flag finalize/reshard resolution, unshard
+hook ordering, `MixedPrecisionPolicy` field mapping/casts, dispatch via
+recorders, ignored parameters, and explicit rejection of `Shard(1)` / 3D mesh /
+offload.
 
 ## Validation status
 

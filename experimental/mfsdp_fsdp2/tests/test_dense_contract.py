@@ -12,23 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU-only contract checks for the dense + HSDP subset of the shim.
+"""Contract checks for the dense + HSDP subset of the shim.
 
-No process group, no DeviceMesh, and no Megatron install: parameters are plain
-objects and the backend is a recorder.
+No process group and no DeviceMesh: parameters are plain objects and the
+Megatron entry points are replaced by recorders where dispatch is exercised.
 """
 
 from __future__ import annotations
 
 import unittest
-from contextlib import ExitStack
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import patch
 
 from mfsdp_fsdp2 import (
     FSDPModule,
     MixedPrecisionPolicy,
-    backend,
     finalize,
     fully_shard,
     fully_shard_spec,
@@ -111,25 +109,8 @@ class DenseContractTest(unittest.TestCase):
     def setUp(self) -> None:
         reset_state()
         self.addCleanup(reset_state)
-        patches = ExitStack()
-        self.addCleanup(patches.close)
-        patches.enter_context(patch.object(backend, "_CACHED", backend._MISSING))
-        patches.enter_context(patch.object(backend, "_import_first", return_value=None))
 
     # ------------------------------------------------------------------ basics
-
-    def test_without_backend_the_contract_is_recorded_but_not_dispatched(self) -> None:
-        module = Node({"w": LocalTensor((8, 8))})
-        self.assertIsNone(backend.load_backend())
-        fully_shard(module, mesh=Mesh(("dp_shard",)), reshard_after_forward=True)
-        finalize()
-        spec = fully_shard_spec(module)
-        self.assertIsInstance(module, FSDPModule)
-        self.assertTrue(spec.finalize_reached)
-        self.assertFalse(spec.dispatched)
-        self.assertEqual(spec.backend, "stub")
-        self.assertEqual(spec.gaps, ())
-        self.assertIsNotNone(spec.megatron_kwargs)
 
     def test_dense_defaults_to_shard0_and_parent_skips_child_params(self) -> None:
         child_param = LocalTensor((4, 4))
@@ -139,6 +120,8 @@ class DenseContractTest(unittest.TestCase):
         mesh = Mesh(("dp_shard",))
         fully_shard(child, mesh=mesh, reshard_after_forward=True)
         fully_shard(parent, mesh=mesh, reshard_after_forward=True)
+        self.assertIsInstance(child, FSDPModule)
+        self.assertIsInstance(parent, FSDPModule)
         child_spec = fully_shard_spec(child)
         parent_spec = fully_shard_spec(parent)
         self.assertEqual(child_spec.parameter_shard_dims, {"w": 0})
@@ -299,9 +282,10 @@ class DenseContractTest(unittest.TestCase):
     # -------------------------------------------------------------- dispatch
 
     def test_dispatch_uses_native_hsdp_placements(self) -> None:
+        import importlib
         import sys
 
-        import mfsdp_fsdp2.backend as backend_mod
+        fully_shard_mod = importlib.import_module("mfsdp_fsdp2.fully_shard")
 
         class Partial:
             def __init__(self, reduce_op: str) -> None:
@@ -309,6 +293,13 @@ class DenseContractTest(unittest.TestCase):
 
         class Replicate:
             pass
+
+        class Placements:
+            def __init__(self, *, dp_axes, parameter, gradient, optimizer) -> None:
+                self.dp_axes = dp_axes
+                self.parameter = parameter
+                self.gradient = gradient
+                self.optimizer = optimizer
 
         tensor_mod = ModuleType("torch.distributed.tensor")
         tensor_mod.Partial = Partial
@@ -339,45 +330,34 @@ class DenseContractTest(unittest.TestCase):
             def __exit__(self, *_args: object) -> bool:
                 return False
 
-        class FakeBackend:
-            placements_cls = SimpleNamespace
+        calls: list[tuple[int, dict]] = []
 
-            def __init__(self) -> None:
-                self.calls: list[tuple[int, dict]] = []
+        def fake_fully_shard(_module: object, **kwargs: object) -> None:
+            calls.append((kwargs["mesh"].ndim, placement_plan(kwargs["placements"])))
 
-            def fsdp_context_cls(self) -> object:
-                return object()
-
-            def fully_shard_context(self, _context: object) -> NullContext:
-                return NullContext()
-
-            def mixed_precision_cls(self, **fields: object) -> dict[str, object]:
-                return fields
-
-            def fully_shard(self, _module: object, **kwargs: object) -> None:
-                self.calls.append((kwargs["mesh"].ndim, placement_plan(kwargs["placements"])))
-
-        fake = FakeBackend()
         with (
-            patch.object(backend_mod, "_CACHED", fake),
             patch.dict(sys.modules, {tensor_mod.__name__: tensor_mod}),
+            patch.object(fully_shard_mod, "FsdpContext", object),
+            patch.object(fully_shard_mod, "fully_shard_context", lambda _c: NullContext()),
+            patch.object(fully_shard_mod, "Placements", Placements),
+            patch.object(fully_shard_mod, "MegatronMixedPrecisionPolicy", lambda **f: f),
+            patch.object(fully_shard_mod, "megatron_fully_shard", fake_fully_shard),
         ):
             hsdp = Node({"w": LocalTensor((4, 4))})
             fully_shard(hsdp, mesh=Mesh(("dp_replicate", "dp_shard")), reshard_after_forward=True)
             finalize()
             spec = fully_shard_spec(hsdp)
             self.assertTrue(spec.dispatched)
-            self.assertEqual(spec.backend, "megatron")
             self.assertEqual(spec.mesh_plan, "replicate_then_shard")
-            self.assertEqual(fake.calls, [(2, spec.megatron_kwargs["placements"])])
-            self.assertEqual(fake.calls[0][1]["gradient"], (("partial", "avg"), ("shard", 0)))
+            self.assertEqual(calls, [(2, spec.megatron_kwargs["placements"])])
+            self.assertEqual(calls[0][1]["gradient"], (("partial", "avg"), ("shard", 0)))
 
             reset_state()
-            fake.calls.clear()
+            calls.clear()
             dense = Node({"w": LocalTensor((4, 4))})
             fully_shard(dense, mesh=Mesh(("dp_shard",)), reshard_after_forward=True)
             finalize()
-            self.assertEqual(fake.calls, [(1, fully_shard_spec(dense).megatron_kwargs["placements"])])
+            self.assertEqual(calls, [(1, fully_shard_spec(dense).megatron_kwargs["placements"])])
 
     def test_ignored_params_are_not_managed(self) -> None:
         managed = LocalTensor((8, 8))
