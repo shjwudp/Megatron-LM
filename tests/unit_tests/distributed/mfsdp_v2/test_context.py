@@ -151,9 +151,49 @@ def test_recorded_execution_order(distributed_setup):
         layer.register_forward_pre_hook(check_prefetched, prepend=True)
         layer.register_full_backward_pre_hook(check_prefetched, prepend=True)
     model.zero_grad(set_to_none=True)
-    model(inputs).sum().backward()
+    # Finalization boundaries are part of the recorded replay signature.
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(inputs).sum().backward()
     for parameter in model.parameters():
-        assert parameter.grad.placements == (Replicate(), Shard(0))
+        assert parameter.grad.placements == (Partial("avg"), Shard(0))
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["default-off", "opt-in"])
+def test_prefetch_non_fused_partial_grads_policy(distributed_setup, enabled):
+    """Recorded lookahead prefetches non-fused inputs only when the policy opts in."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires an inner reduce-scatter.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).to(device)
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        )
+    ) as context:
+        for layer in model:
+            fully_shard(
+                layer,
+                mesh=mesh,
+                placements=_default_placements(),
+                schedule_policy=SchedulePolicy(prefetch_non_fused_partial_grads=enabled),
+            )
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+
+    prefetched = []
+    # Runs after FSDP's pre-backward hook, which performs the lookahead.
+    model[1].register_full_backward_pre_hook(
+        lambda _module, _grad: prefetched.append(
+            model[0].parameter_groups[0].partial_grad is not None
+        )
+    )
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+    context.finish_grad_sync()
+
+    assert prefetched == [enabled]
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["default-off", "opt-in"])
